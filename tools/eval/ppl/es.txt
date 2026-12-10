@@ -1,0 +1,98 @@
+# Diseño del runtime `qw4` (Qwen4-35B-A3B en 7800X3D + RTX 4060 Ti 16 GB)
+
+El objetivo es que el runtime sirva solo para este modelo y esta máquina. Por eso las dimensiones de cabeza y de fila son constantes de compilación (`src/model.h`), y el número de capas, de expertos, el vocabulario y el tamaño de la tabla PLE se leen del fichero RQ. Así se puede ejecutar un modelo diminuto de test con la misma geometría.
+
+## Componentes
+
+| Fichero | Contenido |
+|---|---|
+| `src/rq_format.h` | Formato de fichero y política de cuantización |
+| `src/model.h` | Constantes del modelo |
+| `src/quants.[ch]` | Cuantización y descuantización de referencia en CPU (conversor y tests) |
+| `tools/convert.c` | safetensors BF16 → `.rq` |
+| `src/tokenizer.[ch]` | BPE tipo tiktoken + pre-tokenizador escrito a mano + formato de chat |
+| `src/cpu_moe.[ch]` | Expertos en CPU: Q4_K/Q5_K × int8 con AVX-512 VNNI, pool de 8 hilos fijados a núcleos físicos |
+| `src/gpu/*.cu` | Kernels CUDA hechos a mano para `sm_89`: sin cuBLAS ni CUTLASS, solo el runtime de CUDA |
+| `src/qw4.c` | Carga, plan de memoria, orquestación del forward, muestreo y CLI |
+
+En el host todo es C11 compilado con `gcc-12 -O3 -march=znver4`. Los `.cu` exponen lanzadores `extern "C"`.
+
+## Estado de residuo
+
+Se mantiene `h[4][2048]` en fp32 en la GPU: son los 4 flujos de las hyper-connections.
+
+Cada subcapa (atención o DeltaNet, y MoE) sigue estos pasos:
+
+```
+xn  = rmsnorm_grouped(h) * (1 + w_hc)          (por flujo, grupos de 2048)
+d   = silu(Wdown · xn / 4)                      [256]
+m   = sigmoid(Wup · d)                          [8192]
+mix = mean_s(m[s] * xn[s])                      [2048]   ← entrada del bloque
+inj = 2 * sigmoid(Winj · xn / 4)                [4]
+out = bloque(mix)                               [2048]
+h[s] += inj[s] * out
+```
+
+Al final del forward, `hyper_connection_mixer` (sin `inj`) da `mix`, y las logits son `lm_head · mix`. No hay ninguna otra norma final.
+
+## Decodificación (batch 1): un CUDA graph por token
+
+1. **Host.** Calcula los 16 índices PLE a partir de los últimos tokens. Lee las 16 filas Q8_0 de la tabla PLE, que está mapeada con `mmap` y se precarga con `madvise WILLNEED` en cuanto se conoce el token. Copia la fila del embedding y las filas PLE a un buffer pinned. Después lanza el grafo.
+2. **GPU, capa a capa.** Cada capa se ejecuta con kernels fusionados:
+   - **HC:** RMSNorm agrupada + GEMV de bajada + GEMV de subida + mezcla + inyección, en 2–3 kernels.
+   - **DeltaNet:** un GEMV fusionado `[qkv|z|a|b]`, de 12 320 filas, en Q8_0. Luego la convolución causal y el SiLU, la norma L2 de q y k, y g y β. La actualización recurrente usa un hilo por columna `v` y guarda el estado en registros. La norma con puerta, el GEMV de `out_proj` y el residuo con inyección van detrás.
+   - **Atención:** GEMV fusionado `[q+gate | k | v | idx_qk]`, q_norm/k_norm y RoPE (64 dimensiones, estilo NeoX). Se añade al caché KV en fp16. El indexador solo se ejecuta si `n_ctx > 2048`; por debajo, la atención es densa causal. La atención usa flash-decoding con split-K, después la puerta sigmoide y `o_proj`.
+   - **MoE:**
+     - El router se calcula en BF16, con softmax, top-8 y renormalización.
+     - El experto compartido se calcula siempre en la GPU.
+     - Cada experto activo se ejecuta donde está alojado. Si está en la GPU, un kernel Q4_K/Q5_K lee los ids desde memoria de dispositivo, sin pasar por el host.
+     - Si está en la CPU, la GPU escribe `ids + pesos + x` en memoria del host mapeada (zero-copy) y activa un flag. Los hilos de la CPU, que esperan en un spin, calculan esos expertos y escriben el resultado y su flag. Un kernel de espera en la GPU hace polling de ese flag. Así no hay `cudaStreamSynchronize` y el grafo completo se lanza una sola vez por token.
+3. **`lm_head`.** GEMV Q6_K con 248 320 filas, después top-k en la GPU, y el muestreo final se hace en el host sobre ≤64 candidatos.
+
+## Prefill (T tokens)
+
+- **GEMM con pesos cuantizados.** Las teselas de pesos se descuantizan a int8 o fp16 en memoria compartida y se usa `mma.sync` de los tensor cores. Mientras no exista, la primera versión puede usar un GEMV por lotes de 8–16 tokens.
+- **DeltaNet.** El mismo kernel recurrente, recorriendo los T tokens de forma secuencial. Con el estado en registros, cuesta unos 0,15 ms por capa para 1000 tokens.
+- **Atención.** Atención causal por teselas tipo flash; con más de 2048 tokens, máscara dispersa del indexador.
+- **MoE.** Los tokens se agrupan por experto. Los expertos de la GPU van con GEMM agrupada; los de la CPU, en el pool de hilos con VNNI.
+
+### Prefill: estado actual y medidas
+
+Medido con un documento de 3,4k tokens que no aparece en ningún corpus de perfilado; ha pasado de ~1 400 a ~1 950–2 100 tok/s.
+
+- **Chunks partidos en dos mitades (`layers_prefill_split`).**
+  - Mientras la CPU calcula los expertos de una mitad, la GPU ejecuta el mezclador y el router de la otra, o la capa siguiente de la primera. Matemáticamente equivale a dos chunks de T/2 procesados en orden por capa: la salida es idéntica a la versión sin partir a lo largo de 10 chunks.
+  - Los buffers que viven entre fases (residuo, inyección pendiente, resultado del router y copias en el host) se desplazan por filas. El resto es scratch compartido, porque todo va en un solo stream.
+  - `QW_PF_SPLIT_MIN` es la T mínima para partir (64); con 0 se desactiva. Con `--dump` no se parte.
+- **Router GEMM (`rq_router_bf16_gemm`).** Es un GEMM BF16×fp32 con tiles de 32×64 en memoria compartida, para T ≥ 16. Con T=256 tarda 76 µs; el GEMV por lotes tardaba 725 µs, que eran el 19 % del prefill.
+- **GEMM Q6_P nativa.** `gemm_q8_kernel<…, Q6=true>` lee los bloques Q6_P directamente: 104 B por fila y etapa, desempaquetados a s8 al formar los fragmentos A. Es bit-idéntica a la expansión a Q8_0 que se usaba antes y se ahorra 358 ms de expansiones. `RQ_Q6_EXPAND=1` vuelve al camino antiguo y reserva su workspace.
+- **Lectura anticipada de filas PLE.** Al empezar el prefill se pide la readahead de todos los chunks posteriores.
+- **Lo que queda.** La CPU (≈1,1 s de expertos para 3,4k tokens) y la GPU (≈1,2 s) están casi equilibradas. Al partir el chunk, cada experto de CPU se lee dos veces por capa: 24k ejecuciones frente a 15k.
+
+## Colocación de expertos
+
+El presupuesto de VRAM para expertos se calcula al arrancar a partir de la memoria libre, una vez reservado todo lo demás: unos 7 030–7 180 expertos de 10 240 (12,4–12,7 GiB). Los expertos se ordenan por frecuencia de activación usando `models/expert_stats.bin`. Si ese fichero no existe, el reparto es uniforme por capa. Los más calientes van a la GPU y el resto a la RAM del host, con páginas grandes (`madvise(MADV_HUGEPAGE)`) y residentes.
+
+**De dónde salen las estadísticas.** Sale caro perfilar con un texto que no se parezca a lo que el modelo genera. Con las primeras estadísticas, la prosa en español llamaba a la CPU en el 79 % de las capas. Las actuales salen de `models/profile_corpus.txt`, unos 21 000 tokens generados por el propio runner a partir de 48 prompts en español, inglés y código, algunos con razonamiento. Se combinan con un peso del 80 %, más un 20 % de las anteriores (`models/expert_stats_v1.bin`) para desempatar los expertos raros.
+
+Se generan con `qw4 --spec --profile OUT --text-file models/profile_corpus.txt`. Con `--spec` también se cuenta la capa MTP, que pasa a ser la capa 41 del fichero.
+
+**Efecto.** Las llamadas a la CPU bajan entre un 30 % y un 70 %. Con spec, la prosa sube de 99–113 a 110–121 tok/s y el código no cambia. `QW_STATS=fichero` permite probar otra colocación.
+
+**Borrador con `lm_head` en 4 bits.** El borrador MTP calcula los logits de las 65 536 filas más frecuentes con una copia en Q4_K (72 MiB). La copia se recuantiza desde Q6_K al cargar.
+
+Como el borrador solo propone candidatos y el verify decide qué se acepta, la menor precisión apenas afecta: la aceptación pasa del 87/77 % al 86/75 %. A cambio, el MTP baja de 1,67 a 1,40 ms por paso. En spec la media sube de 127,2 a 129,4 tok/s (+1,7 %) y en código llega al +4 %. `QW_DRAFT_Q4=0` lo desactiva.
+
+Con temperatura 0 el texto puede separarse del de la versión Q6_K en un empate casi exacto. Ya pasaba entre spec y no-spec, porque el verify con 3 tokens y el decode con 1 no son bit-exactos entre sí.
+
+**Tamaño del trozo de prefill: 1024** (`QW_PF_MAX`, entre 64 y 4096). Antes era 512. Prefill de un documento de 15K tokens:
+
+| Trozo | tok/s | Expertos en CPU (llamadas) | Expertos en GPU |
+|---|---|---|---|
+| 512 | 1945 | 104 908 | 7200 |
+| 1024 | 2215 | 63 868 | 7089 |
+| 2048 | 2211 | — | 6868 |
+
+- Con documentos de 4–5K tokens mejora un 7 %. El decode varía menos de un 1 %, aunque caben 111 expertos menos en la GPU.
+- El tiempo de los expertos en CPU solo baja un 5 % aunque se leen un 40 % menos de pesos, así que esa parte está más limitada por el cálculo que por la memoria. La mejora sale de la GPU (cada trozo lee una sola vez los pesos de sus expertos) y de tener menos trozos.
+- Con 2048 no m

@@ -1,0 +1,17 @@
+# Python reference/test environment: make -f mk/... uses .venv/bin/python.
+# Create: ~/miniconda3/bin/python3 -m venv --system-site-packages .venv  (torch 2.8 cu128 + numpy 1.26 come from miniconda)
+#         .venv/bin/python -m pip install -r tools/requirements-ref.txt
+# causal-conv1d / fla are deliberately absent: tests/ref/refmodel.py blocks them (SPEC.md E.2).
+click==8.5.1
+h11==0.16.0
+hf-xet==1.8.2
+httpcore2==2.18.1
+httpx2==2.18.1
+huggingface_hub==2.6.0
+kernels==0.19.1
+regex==2026.12.8
+safetensors==0.8.0
+tiktoken==0.14.0
+tokenizers==0.23.3
+tomlkit==0.15.3
+transformers @ git+https://github.com/huggingface/transformers.git@bbe53e34545eb896f75ba3ce3d5b8e621ca19a2b

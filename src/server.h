@@ -1,0 +1,20 @@
+/* server.h — OpenAI-compatible HTTP API over the qw4 runner (pure C, POSIX sockets + pthreads). */
+#ifndef QW4_SERVER_H
+#define QW4_SERVER_H
+#include "qw4.h"
+#include "tokenizer.h"
+
+typedef struct {
+    const char *host;          /* bind address ("172.17.0.1", "127.0.0.1", "0.0.0.0") */
+    int port;
+    const char *api_key;       /* NULL = no authentication */
+    const char *model_name;    /* id reported by /v1/models and echoed in responses */
+    int n_snapshots;           /* prompt-prefix snapshots kept in pinned host memory */
+    tok_effort default_effort; /* when the request does not choose one */
+    int verbose;
+} qw_server_cfg;
+
+/* Serves until the process is killed. Returns non-zero on a setup error. */
+int qw_serve(qw_model *m, qw_state *s, tokenizer *tk, const qw_server_cfg *cfg);
+
+#endif

@@ -1,0 +1,3 @@
+
+perplexity over 3149 tokens: 1.7492  (top-1 acc 85.74%, 62.4 tok/s)
+vs reference: KL 0.02360 nats/token (top-100 approx), top-1 agreement 96.25% over 3149

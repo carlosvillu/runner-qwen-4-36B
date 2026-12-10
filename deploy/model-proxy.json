@@ -1,0 +1,27 @@
+{
+  "host": "172.17.0.1",
+  "port": 8080,
+  "api_key_file": "/home/carlosvillu/qwen-llamacpp/api-key",
+  "default": "qwen4",
+  "preload": true,
+  "backends": {
+    "qwen4": {
+      "unit": "qwen4-runner.service",
+      "port": 8081,
+      "models": [
+        "qwen4-35b-a3b",
+        "qwen4"
+      ],
+      "load_timeout": 240
+    },
+    "thinkingcap": {
+      "unit": "qwen-thinkingcap.service",
+      "port": 8082,
+      "models": [
+        "qwen3.8-27b-thinkingcap",
+        "thinkingcap"
+      ],
+      "load_timeout": 300
+    }
+  }
+}

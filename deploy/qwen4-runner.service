@@ -1,0 +1,28 @@
+[Unit]
+Description=Qwen4-35B-A3B via qw4 (pure C/CUDA runner, OpenAI-compatible API, MTP spec decoding)
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+# same GPU and same port as the llama.cpp services: only one of them at a time
+Conflicts=qwen-llama.service qwen-thinkingcap.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=carlosvillu
+Group=carlosvillu
+WorkingDirectory=/home/carlosvillu/Development/runner-qwen-4-36B
+ExecStartPre=/bin/bash -c 'for i in {1..30}; do ip -4 addr show docker0 2>/dev/null | grep -q 172.17.0.1 && exit 0; sleep 1; done; exit 1'
+ExecStart=/home/carlosvillu/Development/runner-qwen-4-36B/build/qw4 --serve \
+      --host 127.0.0.1 --port 8081 \
+      --ctx 671744 --kv q8 \
+      --api-key-file /home/carlosvillu/qwen-llamacpp/api-key \
+      --model-name qwen4-35b-a3b \
+      --snapshots 4
+Restart=on-failure
+RestartSec=5
+# loading takes ~10 s (dense weights + 12 GB of experts to VRAM, the rest pinned in RAM)
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,198 @@
+>hold.p + k, R->hold.n - k); R->hold.n -= k;
+        }
+    }
+}
+static void content_end(resp *R) {
+    if (!R->stopped && R->hold.n) { sb_put(&R->content, R->hold.p, R->hold.n); sse_delta_text(R, "content", R->hold.p, R->hold.n); }
+    R->hold.n = 0;
+}
+
+static int is_ws(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
+static void chan_emit(resp *R, chan *c, int reasoning, const char *t, size_t n) {
+    if (reasoning) { sb_put(&c->all, t, n); sse_delta_text(R, "reasoning_content", t, n); }
+    else { sb_put(&c->all, t, n); content_out(R, t, n); }
+}
+/* strip semantics on a stream: leading whitespace skipped, trailing whitespace held until more text */
+static void chan_text(resp *R, chan *c, int reasoning, const char *t, size_t n) {
+    if (!c->started) {
+        while (n && is_ws(*t)) { t++; n--; }
+        if (!n) return;
+        c->started = 1;
+    }
+    size_t body = n;
+    while (body && is_ws(t[body - 1])) body--;
+    if (!body) { sb_put(&c->ws, t, n); return; }
+    if (c->ws.n) { chan_emit(R, c, reasoning, c->ws.p, c->ws.n); c->ws.n = 0; }
+    chan_emit(R, c, reasoning, t, body);
+    if (body < n) sb_put(&c->ws, t + body, n - body);
+}
+static void chan_tok(resp *R, chan *c, int reasoning, int32_t tok) {
+    char out[TOK_STREAM_OUT_MAX + 8];
+    int k = tok_stream_push(G.tk, &c->ts, tok, out);
+    if (k > 0) chan_text(R, c, reasoning, out, (size_t)k);
+}
+static void chan_end(resp *R, chan *c, int reasoning) {
+    char out[TOK_STREAM_OUT_MAX + 8];
+    int k = tok_stream_flush(&c->ts, out);
+    if (k > 0) chan_text(R, c, reasoning, out, (size_t)k);
+    c->ws.n = 0;
+}
+
+/* JSON schema type of parameter `key` of tool `name` ("" if unknown) */
+static const char *param_type(const jnode *tools, const char *name, const char *key) {
+    if (!tools || tools->t != J_ARR) return "";
+    for (int i = 0; i < tools->n; i++) {
+        const jnode *t = tools->kid[i], *f = jget(t, "function");
+        if (!f) f = t;
+        const jnode *nm = jget(f, "name");
+        if (!jis_str(nm, name)) continue;
+        const jnode *pr = jget(jget(f, "parameters"), "properties"), *p = jget(pr, key);
+        const jnode *ty = jget(p, "type");
+        if (ty && ty->t == J_STR) return ty->s;
+        if (ty && ty->t == J_ARR) {   /* ["string", "null"] etc.: string wins */
+            for (int k = 0; k < ty->n; k++) if (jis_str(ty->kid[k], "string")) return "string";
+            if (ty->n && ty->kid[0]->t == J_STR) return ty->kid[0]->s;
+        }
+        if (p && (jget(p, "anyOf") || jget(p, "oneOf"))) return "any";
+        return "";
+    }
+    return "";
+}
+/* <function=NAME>\n<parameter=K>\nV\n</parameter>\n...</function> -> tool call JSON; 0 ok */
+static int parse_tool_call(resp *R, const char *t, size_t n) {
+    const char *e = t + n;
+    const char *f = memmem(t, n, "<function=", 10);
+    if (!f) return -1;
+    f += 10;
+    const char *fe = memchr(f, '>', (size_t)(e - f));
+    if (!fe) return -1;
+    char name[256]; size_t nl = (size_t)(fe - f) < sizeof name - 1 ? (size_t)(fe - f) : sizeof name - 1;
+    memcpy(name, f, nl); name[nl] = 0;
+    while (nl && is_ws(name[nl - 1])) name[--nl] = 0;
+    sb args = {0};
+    sb_putc(&args, '{');
+    int na = 0;
+    const char *p = fe + 1;
+    for (;;) {
+        const char *ps = memmem(p, (size_t)(e - p), "<parameter=", 11);
+        if (!ps) break;
+        ps += 11;
+        const char *pe = memchr(ps, '>', (size_t)(e - ps));
+        if (!pe) break;
+        char key[256]; size_t kl = (size_t)(pe - ps) < sizeof key - 1 ? (size_t)(pe - ps) : sizeof key - 1;
+        memcpy(key, ps, kl); key[kl] = 0;
+        while (kl && is_ws(key[kl - 1])) key[--kl] = 0;
+        const char *v = pe + 1;
+        const char *ve = memmem(v, (size_t)(e - v), "</parameter>", 12);
+        const char *next;
+        if (ve) next = ve + 12;
+        else {   /* unterminated: up to </function> or the end */
+            ve = memmem(v, (size_t)(e - v), "</function>", 11);
+            if (!ve) ve = e;
+            next = ve;
+        }
+        /* the template writes "\n" + value + "\n" */
+        const char *vs = v, *vend = ve;
+        if (vs < vend && *vs == '\n') vs++;
+        if (vend > vs && vend[-1] == '\n') vend--;
+        if (na++) sb_putc(&args, ',');
+        sb_jstr(&args, key, kl); sb_putc(&args, ':');
+        const char *ty = param_type(R->tools, name, key);
+        int raw = 0;
+        if (strcmp(ty, "string")) {
+            jnode *x = jparse_all(vs, (size_t)(vend - vs));
+            if (x) {
+                /* untyped parameter: only structured values / numbers / booleans are taken as JSON */
+                raw = *ty || x->t != J_STR;
+                jfree(x);
+            }
+        }
+        if (raw) sb_put(&args, vs, (size_t)(vend - vs));
+        else sb_jstr(&args, vs, (size_t)(vend - vs));
+        p = next;
+    }
+    sb_putc(&args, '}');
+    /* emit */
+    char cid[40];
+    static const char al[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    uint64_t r = (uint64_t)time(NULL) ^ ((uint64_t)R->ncalls << 32) ^ (uint64_t)(uintptr_t)R ^ (uint64_t)(now_s() * 1e9);
+    strcpy(cid, "call_");
+    for (int i = 0; i < 24; i++) { r = r * 6364136223846793005ULL + 1442695040888963407ULL; cid[5 + i] = al[(r >> 33) % 62]; }
+    cid[29] = 0;
+    sb one = {0};
+    sb_puts(&one, "{\"id\":"); sb_jstr(&one, cid, strlen(cid));
+    sb_puts(&one, ",\"type\":\"function\",\"function\":{\"name\":"); sb_jstr(&one, name, strlen(name));
+    sb_puts(&one, ",\"arguments\":"); sb_jstr(&one, args.p, args.n); sb_puts(&one, "}}");
+    if (R->ncalls) sb_putc(&R->calls_json, ',');
+    sb_put(&R->calls_json, one.p, one.n);
+    if (R->stream) {
+        sb b = {0};
+        sse_head(R, &b);
+        sb_printf(&b, "\"tool_calls\":[{\"index\":%d,", R->ncalls);
+        sb_put(&b, one.p + 1, one.n - 1);   /* {"id":...} without the leading brace */
+        sb_puts(&b, "]},\"finish_reason\":null}]}\n\n");
+        sse_send(R, &b); sb_free(&b);
+    }
+    R->ncalls++;
+    sb_free(&one); sb_free(&args);
+    return 0;
+}
+
+/* sampler with a one-shot forced token (thinking budget) */
+typedef struct { qw_model *m; qw_state *s; sampler *sp; int32_t force; } gsamp;
+static int32_t g_sample(void *c, const float *logits) {
+    gsamp *g = c;
+    if (g->force >= 0) { int32_t t = g->force; g->force = -1; return t; }
+    return sample_l(g->m, g->s, g->sp, logits);
+}
+
+static tok_effort effort_of(const char *v, int *ok) {
+    *ok = 1;
+    if (!strcmp(v, "none") || !strcmp(v, "off") || !strcmp(v, "disabled")) return TOK_EFFORT_OFF;
+    if (!strcmp(v, "minimal") || !strcmp(v, "low")) return TOK_EFFORT_LOW;
+    if (!strcmp(v, "medium") || !strcmp(v, "high") || !strcmp(v, "default")) return TOK_EFFORT_HIGH;
+    if (!strcmp(v, "xhigh") || !strcmp(v, "max") || !strcmp(v, "maximum")) return TOK_EFFORT_XHIGH;
+    *ok = 0; return TOK_EFFORT_DEFAULT;
+}
+
+/* append the raw JSON array `arr` with one more element `el` */
+static void json_array_append(sb *out, const jnode *arr, const char *el, size_t eln) {
+    const char *p = arr->raw, *e = arr->raw + arr->rawn;
+    while (e > p && e[-1] != ']') e--;
+    e--;                                   /* at ']' */
+    sb_put(out, p, (size_t)(e - p));
+    if (arr->n) sb_putc(out, ',');
+    sb_put(out, el, eln);
+    sb_putc(out, ']');
+}
+
+static void handle_chat(int fd, http_req *rq) {
+    jnode *root = rq->body ? jparse_all(rq->body, rq->bodyn) : NULL;
+    if (!root || root->t != J_OBJ) { send_error(fd, 400, "invalid_request_error", NULL, "request body must be a JSON object"); jfree(root); return; }
+    const jnode *msgs = jget(root, "messages");
+    if (!msgs || msgs->t != J_ARR || !msgs->n) { send_error(fd, 400, "invalid_request_error", NULL, "messages must be a non-empty array"); jfree(root); return; }
+    const jnode *tools = jget(root, "tools");
+    if (tools && tools->t != J_ARR) tools = NULL;
+    if (tools && !tools->n) tools = NULL;
+    if (jis_str(jget(root, "tool_choice"), "none")) tools = NULL;
+    const jnode *kw = jget(root, "chat_template_kwargs");
+
+    /* ---- reasoning effort: enable_thinking=false wins, then reasoning_effort, then the default */
+    tok_effort effort = G.cfg.default_effort;
+    int ok;
+    const jnode *re = jget(root, "reasoning_effort");
+    if (!re) re = jget(kw, "reasoning_effort");
+    if (!re) re = jget(jget(root, "reasoning"), "effort");
+    if (re && re->t == J_STR) {
+        tok_effort e = effort_of(re->s, &ok);
+        if (!ok) { send_error(fd, 400, "invalid_request_error", NULL, "unsupported reasoning_effort (none, low, medium, high, xhigh)"); jfree(root); return; }
+        effort = e;
+    }
+    const jnode *et = jget(kw, "enable_thinking");
+    if (!et) et = jget(root, "enable_thinking");
+    if (et && et->t == J_FALSE) effort = TOK_EFFORT_OFF;
+    if (et && et->t == J_TRUE && effort == TOK_EFFORT_OFF) effort = TOK_EFFORT_HIGH;
+    int budget = -1;
+    const char *bf[] = { "thinking_budget_tokens", "thinking_budget", "thinking_token_budget", "reasoning_budget" };
+    for (int i = 0; i < 4; i++) {
+   

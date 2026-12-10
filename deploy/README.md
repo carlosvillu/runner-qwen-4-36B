@@ -1,0 +1,100 @@
+# Servicio HTTP OpenAI-compatible (qw4 --serve)
+
+Servidor en C puro dentro del mismo binario `build/qw4`. Un solo modelo en VRAM,
+peticiones serializadas con un mutex (una generación a la vez), SSE streaming.
+
+## Despliegue: proxy + backends
+
+```
+Mac / Cloudflare / Pi ──► qwen-model-proxy  172.17.0.1:8080  (comprueba la API key, elige por "model")
+                             ├─► qwen4-runner.service      127.0.0.1:8081  model: qwen4-35b-a3b
+                             └─► qwen-thinkingcap.service  127.0.0.1:8082  model: qwen3.8-27b-thinkingcap
+```
+
+- Solo cabe un modelo en VRAM. Si llega una petición para el otro, el proxy espera a que terminen
+  las peticiones en curso, para el servicio activo, arranca el pedido y espera a su `/health`.
+  Swap ≈ 10–17 s. Un `model` desconocido va al modelo cargado.
+- `GET /health` del proxy dice cuál está cargado; `GET /v1/models` lista los dos.
+- Ficheros: `model-proxy.py` (solo stdlib, python 3.10), `model-proxy.json` (backends, alias,
+  modelo por defecto que se precarga), `qwen-model-proxy.service` (habilitado al arranque).
+- Añadir otro modelo: entrada nueva en `model-proxy.json` con su unit y puerto en 127.0.0.1.
+- Logs: `sudo journalctl -u qwen-model-proxy -f` (rutado/swaps), `-u qwen4-runner -f` (una línea por petición).
+- API key: `/home/carlosvillu/qwen-llamacpp/api-key` (`Authorization: Bearer …` o `X-Api-Key`).
+- **Nunca** lanzar `build/qw4` por CLI con qwen4-runner activo:
+  `sudo systemctl stop qwen-model-proxy qwen4-runner qwen-thinkingcap` antes.
+
+## Contexto: 670K (`--ctx 671744 --kv q8`)
+
+Pensado para Pi con auto-compact al 60% → compacta hacia los 400K.
+
+- KV en int8 (bloques de 32 con escala fp16, `--kv q8`): ≈ 11.7 KB/token (10 capas QSA + MTP) → 7.5 GB a 670K,
+  menos que 400K en fp16 (8.6 GB): 3124 expertos en GPU frente a 2661.
+- Calidad q8 vs f16 (`--ppl F --ppl-tail 1024 --ppl-save/--ppl-ref`, 262K de contexto, misma colocación):
+  código sin repeticiones KL 0.047, top-1 igual 94%, ppl +0.5%; recuperar texto visto 217K tokens antes:
+  idéntico (KL 0). Referencia: solo mover 1000 expertos GPU↔CPU en f16 da KL 0.039 / 94.3% / ppl −1.3%.
+- Velocidad (bench, sin MTP): 400K f16 → 56.7 tok/s; 670K q8 → 58.6 tok/s, prefill 2K 2770 tok/s.
+  Con MTP ~86 tok/s en conversación corta. Prefill q8 ~3% más lento que f16 a 262K.
+
+Medidas f16 por tamaño de contexto (bench, sin MTP), para referencia:
+
+| --ctx | expertos GPU | decode @pos 512 | prefill 2K |
+|---|---|---|---|
+| 32768 | 6854 | 75.5 tok/s | 2140 tok/s |
+| 131072 | 5762 | 69.8 | 2850 |
+| 262144 | 4305 | 65.4 | 2930 |
+| 409600 | 2661 | 59.2 | 2120 |
+
+Con contexto lleno: prefill de 65K/196K/393K tokens = 35 s / 137 s / 325 s; decode a 196K/393K = 53/50 tok/s.
+- Prefill largo en trozos de 16K: entre trozos comprueba si el cliente se fue y manda keep-alive
+  (SSE `: prefill n/N`; sin stream, cabeceras 200 adelantadas + espacios), para que cloudflared (~100 s) no corte.
+- Snapshots (4, 68 MB, incluyen logits): un prompt idéntico no hace prefill; un snapshot solo se usa si sus
+  tokens siguen siendo prefijo de lo que hay en la caché KV (otra conversación intercalada lo invalida).
+
+## Endpoints
+
+| Ruta | Auth | |
+|---|---|---|
+| `GET /health` | no | `{"status":"ok"}` |
+| `GET /v1/models` | sí | id `qwen4-35b-a3b` |
+| `POST /v1/chat/completions` | sí | stream / no stream, tools, reasoning |
+
+Parámetros soportados: `messages`, `tools`, `stream`, `stream_options.include_usage`,
+`max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`,
+`reasoning_effort` (`none|minimal|low|medium|high|xhigh`), `enable_thinking` /
+`chat_template_kwargs.enable_thinking`, `thinking_budget_tokens` (fuerza `</think>`).
+
+- El razonamiento sale en `reasoning_content`; las llamadas a herramientas en `tool_calls`
+  (argumentos tipados según el schema de la petición).
+- `usage` incluye `prompt_tokens_details.cached_tokens` y `completion_tokens_details.reasoning_tokens`.
+
+## Caché de prompt
+
+1. **Agent loop**: si el prompt nuevo empieza por la conversación anterior + respuesta, solo se
+   hace prefill de lo nuevo (típico: 1500 tok de prompt, 15–130 tok de prefill).
+2. Extensión del contexto anterior.
+3. Restauración de snapshot (LRU) cuando se comparte un prefijo largo con una petición previa.
+
+## Ejemplo
+
+```
+KEY=$(cat /home/carlosvillu/qwen-llamacpp/api-key)
+curl -s http://172.17.0.1:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","reasoning_effort":"low","messages":[{"role":"user","content":"Hola"}]}'
+```
+
+## Pi
+
+Provider `qwen4-local` en `~/.pi/agent/models.json` (api `openai-completions`,
+`thinkingFormat: "openai"`, `requiresReasoningContentOnAssistantMessages: true`).
+
+```
+pi --model qwen4-local/qwen4-35b-a3b --thinking medium
+```
+
+Nota: con `pi -p` desde un script sin TTY, redirigir `</dev/null` o Pi se queda esperando stdin.
+
+## Rendimiento (RTX 4060 Ti 16 GB)
+
+Prefill ~2400 tok/s, decode ~110–130 tok/s (MTP especulativo), primera respuesta de un agent
+loop con system prompt de Pi (~1450 tok) en <1 s, turnos siguientes 0.3–0.6 s.

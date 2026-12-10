@@ -1,0 +1,18 @@
+# weights and converted models (tens of GB)
+models/
+# build output
+build/
+# python
+.venv/
+__pycache__/
+*.pyc
+# generated golden references (regenerate with tests/ref/make_tiny.py / golden.py)
+tests/ref/tiny/
+tests/ref/real/
+# eval: large generated inputs and the pod key
+tools/eval/items.jsonl
+tools/eval/data/
+tools/eval/pod_key
+tools/eval/haystack.txt
+# logs
+*.log

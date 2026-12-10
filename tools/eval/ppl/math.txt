@@ -1,0 +1,55 @@
+We have a disk. Two perpendicular diameters divide disk into 4 quadrants. Then 25 more chords, each with endpoints chosen at random on the perimeter in different quadrants (i.e., each chord's endpoints lie in two different quadrants).
+
+We need expected number of regions the disk is divided into.
+
+Euler's formula approach: For chords in a disk, the number of regions = 1 + (number of chords) + (number of interior intersection points) — assuming chords are segments (both diameters are chords through the disk). Actually standard result: if we have chords in general position (no three concurrent), regions = 1 + C + I where C is number of chords and I is number of interior intersection points.
+
+With degenerate cases, the formula regions = 1 + C + (number of intersection points counted appropriately): Actually general formula: number of regions = 1 + C + sum over interior intersection points... Let's use Euler's formula carefully.
+
+Let's do: Start with disk = 1 region. Adding a chord increases regions by 1 + (number of interior intersection points on that chord with previously drawn chords... careful) Actually adding a chord that crosses k existing chords at k distinct interior points adds k+1 regions. If it passes through an existing intersection point (where m chords already meet), the count changes.
+
+Let's just use: R = 1 + C + I where I counts intersection points with multiplicity: For a point where m chords cross concurrently, it contributes... Let's verify: In general, using Euler formula: V - E + F = 2.
+
+Vertices: 4 arc endpoints? Actually let's include disk boundary. Let's set up: The chords' 2*27 = 54 endpoints lie on the circle. Plus the circle arcs. Plus interior intersection points.
+
+Let's assume general position mostly: the two diameters intersect at center. Also, random chords' endpoints are random, so coincidences have probability 0 except... hmm, but there's a deterministic structure: the two diameters. Random chords could pass through the center? Probability zero. So essentially, the only "special" thing is that the diameters are fixed and the chords' endpoints are in different quadrants.
+
+Wait, but why specify "in different quadrants"? Because a chord with both endpoints in the same quadrant would... hmm. Actually I think the point is that chords are guaranteed to cross the two diameters. Let's think: A chord whose endpoints lie in two different quadrants must cross at least one of the two diameters? Let's think.
+
+Quadrants: labeled 1,2,3,4 in order. A chord connecting a point in quadrant A to a point in quadrant B. If A and B are adjacent (e.g., 1 and 2), the chord crosses the shared radius (diameter half) exactly once? Hmm, let's think in terms of the boundary. The two diameters divide the circle into 4 arcs, each an open quarter-circle arc. Points chosen in different quadrants means different arcs.
+
+Chord between two points on circle: it separates the circle into two arcs. The chord crosses a given radius (from center to boundary point p) iff exactly one endpoint... hmm, let's think: chord PQ crosses radius OP (where P is on the circle) iff the arc PQ not containing P... hmm.
+
+Alternative approach: The number of regions formed by chords in a disk. Let's use the formula: R = 1 + C + X where X = number of interior intersection points counted properly.
+
+Actually the standard result: For an arrangement of chords in a disk, if no three chords meet at a point, R = 1 + C + I where I is number of interior intersection points. In general, we can perturb: R = 1 + C + sum over intersection points P of (multiplicity contribution). Let's derive: at an interior point where m chords cross, instead of m chords passing through one point, we perturb to m(m-1)/2 intersection points... no wait, perturbing m lines through a point to general position increases the number of intersection points by C(m,2) - 1 and increases regions? Let's just compute: if m chords pass through a single point, that point is 1 vertex but generically C(m,2). The region count: For an arrangement, R = 1 + C + I where I counts intersection points; when m chords are concurrent, we should count that point as contributing (m-1) intersections? Let's check with 3 lines through a point in a disk (chords): 3 diameters. Regions = 6. Formula 1 + C + I with I=1 gives 5. Wrong. With I contributing m-1 = 2 gives 1+3+2 = 6. Correct. So a concurrency point of m chords contributes (m-1) to the count. Hmm, let's double-check: Actually let's verify with Euler formula generally.
+
+Euler: V - E + F = 2 for the planar graph including the disk boundary.
+
+Let's define: the disk boundary circle. Vertices on the circle: 2C endpoints (assuming all distinct). Interior vertices: intersection points. Each interior intersection point where m chords meet: as a vertex it's 1 vertex, but edges...
+
+Hmm, let's think of it differently. Let's just use the incremental approach: adding a chord to an arrangement: it gets divided into (number of interior intersection points on it with existing chords, counted as distinct points... ) hmm. If a new chord crosses existing arrangement at k distinct points, it is divided into k+1 pieces, each piece splits a region into two, adding k+1 regions. If the new chord passes through an existing vertex where m chords concur, that point counts as 1 crossing point among the distinct points. So R increments by k+1 where k = number of distinct crossing points on the new chord.
+
+Now: Total R = 1 + sum over chords of (1 + number of distinct existing crossing points on the chord).
+
+For a generic arrangement with all intersections simple, R = 1 + C + I where I = number of intersection points = sum over pairs of chords that cross.
+
+If a point has m chords concurrent, that accounts for C(m,2) pairs but 1 crossing point for each chord... Hmm, let's consider the "effective" count: define for each pair of crossing chords, it contributes 1 if the intersection point is simple; if the point has m chords, then... Let's compute with the incremental method: chords added one at a time. Suppose m chords all pass through point O. Order of addition: chord 1 added. Chord 2 added crosses chord 1 at O: contributes 1 crossing → +2 regions. Chord 3 added passes through O which is already a vertex (crossing point with chord 1 and 2, but as a distinct point it's 1 point): contributes +2 regions, not +3. So total for m concurrent chords: 1 + 2(m-1) = 2m - 1 regions added beyond initial. Compare with generic: 1 + C(m,2) intersections. Hmm, so it's not simply "pairs".
+
+So the formula R = 1 + C + I' where I' = sum over intersection points P of (d(P) - 1) where d(P) is number of chords through P? Let's check: m concurrent chords: sum over points of (d-1) = m-1. But we computed regions added = 2m-1 beyond initial 1. Hmm, that gives 1 + C + (m-1) = 1 + m + m - 1 = 2m+1, but actual is 1 + 2m-1 = 2m. Hmm, let me recompute.
+
+Wait, I need to recount. Adding chord 1: +1 region (0 crossings). Chord 2: crosses chord 1 at one point: +2 regions. Chord 3: through O, only distinct crossing point is O: +2 regions. Similarly chords 4..m each +2. Total regions = 1 + 1 + 2(m-1) = 2m. For m=3: 6 regions. Correct (3 diameters → 6 regions). Good.
+
+Generic: 1 + m + C(m,2). For m=3 generic: 1+3+3 = 7. Hmm, but wait 3 chords in general position forming a triangle inside: 1+3+3 = 7. Yes correct.
+
+So concurrency reduces regions. Formula: R = 1 + C + sum over intersection points P of (number of chords through P - 1)? For concurrent: 1 + m + (m-1) = 2m. Yes! That matches. For generic: sum over C(m,2) points each contributing 1: 1 + m + C(m,2). Correct.
+
+Hmm wait, but is that formula right in general? Let's double check with the incremental argument. Actually the formula R = 1 + C + Σ_P (d(P) - 1) where the sum is over interior intersection points and d(P) = number of chords through P. Let me verify with a known case: two diameters: R = 1 + 2 + (2-1) = 4. Correct.
+
+OK so now let's think about the expected number of regions.
+
+Now, here's a subtlety: the two diameters intersect at the center. The 25 random chords are generic (probability 0 of three chords concurrent, etc.). But wait—the diameters intersect each other at the center, that's one point with d=2.
+
+But also: do the random chords cross the diameters? A chord with endpoints in different quadrants must cross at least one diameter line... hmm, but must cross a diameter (the segment through the disk) — since the diameters are full diameters (chords through the center), a chord crosses a diameter iff ... Let's think: diameter 1 is a chord dividing the disk into two halves (upper and lower, say). Actually let diameters be horizontal and vertical lines. Quadrants: Q1 (upper right), Q2 (upper left), Q3 (lower left), Q4 (lower right).
+
+Chord with endpoints in Q1 and Q3 (opposite quadrants): must cross both diameters? Let's see: endpoint A in upper right, endpoint B in lower left. The chord AB: does it cross the vertical diameter? Hmm. Consider A = (1,0)+ tiny... let's parametriz
