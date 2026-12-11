@@ -48,7 +48,8 @@ Con contexto lleno: prefill de 65K/196K/393K tokens = 35 s / 137 s / 325 s; deco
 - Prefill largo en trozos de 16K: entre trozos comprueba si el cliente se fue y manda keep-alive
   (SSE `: prefill n/N`; sin stream, cabeceras 200 adelantadas + espacios), para que cloudflared (~100 s) no corte.
 - Snapshots (4, 68 MB, incluyen logits): un prompt idéntico no hace prefill; un snapshot solo se usa si sus
-  tokens siguen siendo prefijo de lo que hay en la caché KV (otra conversación intercalada lo invalida).
+  tokens siguen siendo prefijo de lo que hay en la caché KV (para volver a otra conversación están las
+  conversaciones aparcadas, ver abajo).
 
 ## Endpoints
 
@@ -73,6 +74,16 @@ Parámetros soportados: `messages`, `tools`, `stream`, `stream_options.include_u
    hace prefill de lo nuevo (típico: 1500 tok de prompt, 15–130 tok de prefill).
 2. Extensión del contexto anterior.
 3. Restauración de snapshot (LRU) cuando se comparte un prefijo largo con una petición previa.
+4. **Conversaciones aparcadas** (varios usuarios, o las peticiones laterales de Pi): antes de que otra
+   conversación pise el estado, la actual (≥ 4096 tokens) se guarda en RAM pinned: snapshot + filas de la
+   caché KV (~12,4 KB/token en q8; si ya estaba guardada, solo las filas nuevas). Si una petición continúa
+   una conversación aparcada, se restaura (~10 GB/s: 20K tokens en ~0,02 s) en vez de rehacer el prefill.
+   Hasta 6 conversaciones, LRU dentro de `--park-mb` (6144 por defecto; 0 lo desactiva). La salida es
+   idéntica a no haber cambiado de conversación (`qw4 --snaptest --text-file F`).
+
+Las peticiones se atienden de una en una. Las que esperan reciben keep-alive cada 5 s (SSE `: queued N s`;
+sin stream, cabeceras 200 adelantadas + espacios) y se descartan si el cliente se va. El log de cada
+petición indica `queued`, `parked` y `restored` con sus tiempos.
 
 ## Ejemplo
 

@@ -203,6 +203,13 @@ int  qw_spec_step(qw_model *m, qw_state *s, int32_t cur, const int32_t *drafts, 
 size_t qw_snapshot_bytes(qw_model *m, qw_state *s);
 int  qw_snapshot_save(qw_model *m, qw_state *s, void *host);
 int  qw_snapshot_restore(qw_model *m, qw_state *s, const void *host);
+/* KV cache rows of positions [a, b) (attention layers) and MTP rows [ma, mb) to / from a host buffer laid out
+ * for `cap` positions (qw_kv_host_bytes(cap) bytes, cap % 4 == 0; a is rounded down to a multiple of 4).
+ * With a snapshot taken at the same point, the rows [0, n_past) / [0, qw_n_mtp) restore the whole state. */
+size_t qw_kv_host_bytes(qw_model *m, qw_state *s, int cap);
+int  qw_kv_save(qw_model *m, qw_state *s, void *host, int cap, int a, int b, int ma, int mb);
+int  qw_kv_restore(qw_model *m, qw_state *s, const void *host, int cap, int a, int b, int ma, int mb);
+int  qw_n_mtp(const qw_state *s);
 extern double qw_pf_t[4];    /* prefill: host, GPU wait, CPU experts (s), CPU experts run */
 extern double qw_spec_t[4];   /* accumulated: verify, sample, mtp, total (s) */
 /* debug: dump residual stream after every layer of the next forward */

@@ -12,6 +12,7 @@ typedef struct {
     int n_snapshots;           /* prompt-prefix snapshots kept in pinned host memory */
     tok_effort default_effort; /* when the request does not choose one */
     int verbose;
+    int park_mb;               /* host memory for parked conversations (snapshot + KV rows), 0 = off */
 } qw_server_cfg;
 
 /* Serves until the process is killed. Returns non-zero on a setup error. */
