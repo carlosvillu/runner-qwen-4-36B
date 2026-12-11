@@ -136,7 +136,7 @@ int main(int argc, char **argv) {
     const char *core_override = NULL, *ple_override = NULL, *dec_s = NULL;
     int graph_decode = 0, spec_off = 0, snaptest = 0, ppl_tail = 0;
     const char *ppl_save = NULL, *ppl_ref = NULL;
-    int serve = 0, port = 8080, n_snap = 4; const char *host = "127.0.0.1", *key_file = NULL, *model_name = NULL;
+    int serve = 0, port = 8080, n_snap = 4, park_mb = 6144; const char *host = "127.0.0.1", *key_file = NULL, *model_name = NULL;
     int n_max = 4096, bench = 0, pp = 512, tg = 128, show_think = 0, decode_steps = 0;
     sampler sp = { 1.0f, 0.95f, 0.0f, 20, 0 };
     int temp_set = 0;
@@ -189,6 +189,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--api-key-file")) key_file = NEXT;
         else if (!strcmp(a, "--model-name")) model_name = NEXT;
         else if (!strcmp(a, "--snapshots")) n_snap = atoi(NEXT);
+        else if (!strcmp(a, "--park-mb")) park_mb = atoi(NEXT);
         else if (!strcmp(a, "--spec-n")) o.spec = atoi(NEXT) == 1 ? 1 : 2;
         else if (!strcmp(a, "--draft-vocab")) o.draft_vocab = atoi(NEXT);
         else { usage(); return 1; }
@@ -385,7 +386,7 @@ int main(int argc, char **argv) {
             if (!key) return 1;
             while (kl && (key[kl - 1] == '\n' || key[kl - 1] == '\r' || key[kl - 1] == ' ')) key[--kl] = 0;
         } else if (getenv("QW_API_KEY")) key = strdup(getenv("QW_API_KEY"));
-        qw_server_cfg sc = { host, port, key, model_name, n_snap, TOK_EFFORT_HIGH, o.verbose };
+        qw_server_cfg sc = { host, port, key, model_name, n_snap, TOK_EFFORT_HIGH, o.verbose, park_mb };
         if (effort_s) {
             if (!strcmp(effort_s, "off")) sc.default_effort = TOK_EFFORT_OFF;
             else if (!strcmp(effort_s, "low")) sc.default_effort = TOK_EFFORT_LOW;
@@ -393,6 +394,7 @@ int main(int argc, char **argv) {
         }
         return qw_serve(&m, &s, tk, &sc);
     }
+    if (snaptest && !prompt && text_file) { size_t len; prompt = read_file(text_file, &len); if (!prompt) return 1; }
     if (snaptest && prompt) {   /* snapshot/restore must not change anything (greedy, same chunking) */
         tok_msg um = { .role = "user", .content = prompt };
         tok_chat_opts c0 = tok_chat_defaults(); c0.effort = TOK_EFFORT_OFF;
@@ -416,7 +418,37 @@ int main(int argc, char **argv) {
         int same = out1.n == out2.n && !memcmp(out1.ids, out2.ids, 4 * out1.n);
         printf("\nsnapshot %.1f MB, save %.1f ms, restore %.1f ms: %s (%zu vs %zu tokens)\n", sb / 1e6,
                1e3 * (b - a), 1e3 * (d - c), same ? "IDENTICAL" : "DIFFERENT", out1.n, out2.n);
-        return same ? 0 : 1;
+        /* parking: snapshot + KV rows (saved in two parts, like a conversation parked twice), the whole state
+         * overwritten from position 0 by another prompt, then restored */
+        const int cap = ((int)pr.n + 2 * n_max + 256 + 3) & ~3;
+        const size_t kb = qw_kv_host_bytes(&m, &s, cap); void *kv; CK(cudaMallocHost(&kv, kb));
+        tok_ids out3 = {0}, out4 = {0}, g1 = {0};
+        qw_reset(&m, &s);
+        qw_prefill(&m, &s, pr.ids, na);
+        const int n1 = s.n_past, mn1 = qw_n_mtp(&s);
+        qw_kv_save(&m, &s, kv, cap, 0, n1, 0, mn1);                 /* first park */
+        generate(&m, &s, tk, &g, 40, 0, 0, &g1, NULL);              /* the conversation goes on */
+        double e = now_s();
+        qw_snapshot_save(&m, &s, snap);
+        qw_kv_save(&m, &s, kv, cap, n1, s.n_past, mn1, qw_n_mtp(&s));   /* second park: only the new rows */
+        double f = now_s();
+        const int np = s.n_past;
+        qw_prefill(&m, &s, pr.ids + na, nb);
+        generate(&m, &s, tk, &g, n_max, 0, 0, &out3, NULL);
+        qw_reset(&m, &s);                                           /* another conversation takes the state */
+        qw_prefill(&m, &s, pr.ids + 7, (int)pr.n - 7);
+        generate(&m, &s, tk, &g, 37, 0, 0, &junk, NULL);
+        double h = now_s();
+        qw_snapshot_restore(&m, &s, snap);
+        qw_kv_restore(&m, &s, kv, cap, 0, np, 0, qw_n_mtp(&s));
+        double k = now_s();
+        qw_prefill(&m, &s, pr.ids + na, nb);
+        generate(&m, &s, tk, &g, n_max, 0, 0, &out4, NULL);
+        int same2 = out3.n == out4.n && !memcmp(out3.ids, out4.ids, 4 * out3.n);
+        printf("park %d tok (KV %.1f MB for %d positions), save %.1f ms, restore %.1f ms: %s (%zu vs %zu tokens)\n",
+               np, qw_kv_host_bytes(&m, &s, (np + 3) & ~3) / 1e6, np, 1e3 * (f - e), 1e3 * (k - h),
+               same2 ? "IDENTICAL" : "DIFFERENT", out3.n, out4.n);
+        return same && same2 ? 0 : 1;
     }
     /* ---------------------------------------------------------- chat */
     tok_chat_opts co = tok_chat_defaults();

@@ -1191,3 +1191,58 @@ int qw_snapshot_restore(qw_model *m, qw_state *s, const void *host) {
     CK(cudaStreamSynchronize(s->st));
     return 0;
 }
+
+/* ---- KV cache rows <-> host (conversation parking)
+ * Host layout for `cap` positions (cap % 4 == 0), per attention layer in order, then the MTP layer:
+ *   K [heads][cap][row]  V [heads][cap][row]  (row = 256 B int8 or 512 B fp16)
+ *   KS [heads][cap][16]  VS [heads][cap][16]  (int8 only: fp16 scale per 32 values)
+ *   IK [cap/4][256]                           (pooled indexer keys, one row per complete group of 4)
+ * The device layout is the same with max_ctx in place of cap, so rows [a, b) of each head are contiguous. */
+static size_t kv_row_bytes(const qw_state *s) { return s->kv_q8 ? 256 : 512; }
+static size_t kv_layer_bytes(const qw_state *s, size_t cap) {
+    size_t b = 2 * (size_t)QW_ATT_KV_HEADS * cap * kv_row_bytes(s);
+    if (s->kv_q8) b += 2 * (size_t)QW_ATT_KV_HEADS * cap * 16;
+    return b + cap / 4 * QW_IDX_HEAD_DIM * 2;
+}
+size_t qw_kv_host_bytes(qw_model *m, qw_state *s, int cap) {
+    int nl = s->spec ? 1 : 0;
+    for (int l = 0; l < m->n_layers; l++) nl += m->L[l].is_attn;
+    return (size_t)nl * kv_layer_bytes(s, (size_t)((cap + 3) & ~3));
+}
+/* dir 0: device -> host, 1: host -> device */
+static void kv_copy_layer(qw_state *s, qw_qsa_state *q, uint8_t *h, size_t cap, int a, int b, int dir) {
+    a &= ~3;
+    if (b <= a) return;
+    const size_t mc = (size_t)s->max_ctx, rb = kv_row_bytes(s), n = (size_t)(b - a);
+    const enum cudaMemcpyKind k = dir ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost;
+#define KVC(dev, host, bytes) CK(cudaMemcpyAsync(dir ? (void *)(dev) : (void *)(host), dir ? (const void *)(host) : (const void *)(dev), bytes, k, s->st))
+    uint8_t *hp = h;
+    void *arr[4] = { q->k, q->v, q->ks, q->vs };
+    const size_t rbs[4] = { rb, rb, 16, 16 };
+    for (int i = 0; i < (s->kv_q8 ? 4 : 2); i++) {
+        for (int g = 0; g < QW_ATT_KV_HEADS; g++)
+            KVC((uint8_t *)arr[i] + ((size_t)g * mc + a) * rbs[i], hp + ((size_t)g * cap + a) * rbs[i], n * rbs[i]);
+        hp += (size_t)QW_ATT_KV_HEADS * cap * rbs[i];
+    }
+    const size_t g0 = (size_t)a / 4, g1 = (size_t)b / 4, ikr = QW_IDX_HEAD_DIM * 2;
+    if (g1 > g0) KVC((uint8_t *)q->ik + g0 * ikr, hp + g0 * ikr, (g1 - g0) * ikr);
+#undef KVC
+}
+static int kv_copy(qw_model *m, qw_state *s, void *host, int cap, int a, int b, int ma, int mb, int dir) {
+    if (cap & 3 || b > cap || mb > cap || b > s->max_ctx || mb > s->max_ctx) return -1;
+    if (!dir) CK(cudaStreamSynchronize(s->st));
+    uint8_t *h = host;
+    const size_t lb = kv_layer_bytes(s, (size_t)cap);
+    for (int l = 0; l < m->n_layers; l++)
+        if (m->L[l].is_attn) { kv_copy_layer(s, &s->qsa[l], h, (size_t)cap, a, b, dir); h += lb; }
+    if (s->spec) kv_copy_layer(s, &s->mtp_qsa, h, (size_t)cap, ma, mb, dir);
+    CK(cudaStreamSynchronize(s->st));
+    return 0;
+}
+int qw_kv_save(qw_model *m, qw_state *s, void *host, int cap, int a, int b, int ma, int mb) {
+    return kv_copy(m, s, host, cap, a, b, ma, mb, 0);
+}
+int qw_kv_restore(qw_model *m, qw_state *s, const void *host, int cap, int a, int b, int ma, int mb) {
+    return kv_copy(m, s, (void *)host, cap, a, b, ma, mb, 1);
+}
+int qw_n_mtp(const qw_state *s) { return s->spec ? s->n_mtp : 0; }

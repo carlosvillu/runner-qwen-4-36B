@@ -16,6 +16,12 @@
  *       to pinned host memory (qw_snapshot_save, ~67 MB, 5 ms) and is restored (exact: same output).
  * Otherwise the state is reset and the whole prompt is prefilled.
  *
+ * Parked conversations (several users / agents): before the state is given to another conversation, the
+ * current one (>= PARK_MIN tokens) is parked in pinned host memory: a snapshot plus its KV cache rows (only
+ * the rows added since it was last parked).  A request that continues a parked conversation brings it back
+ * (~0.1 s per GB over PCIe) instead of prefilling it again.  LRU within --park-mb.  Requests waiting for the
+ * model get keep-alives, so proxies don't drop them while another one runs.
+ *
  * Reasoning: the model thinks between <think> and </think>; that text goes to message.reasoning_content
  * (delta.reasoning_content when streaming), the answer to content.  Tool calls (<tool_call> blocks with
  * <function=NAME><parameter=KEY>VALUE</parameter></function>) become OpenAI tool_calls; parameter values
@@ -355,6 +361,15 @@ static int peer_gone(int fd) {
 
 /* ================================================================ server state */
 typedef struct { tok_ids toks; void *mem; uint64_t used; } snapshot;
+/* a conversation parked in host memory: snapshot + KV rows [0, kv_n) (MTP rows [0, mtp_n)) of the state after toks */
+typedef struct {
+    tok_ids toks, hist; int hist_ok;
+    void *snap, *kv; int cap; size_t bytes;
+    int kv_n, mtp_n;
+    uint64_t used;
+} parked;
+#define MAX_PARK 6
+#define PARK_MIN 4096
 static struct {
     qw_model *m; qw_state *s; tokenizer *tk; qw_server_cfg cfg;
     pthread_mutex_t mu;
@@ -362,6 +377,7 @@ static struct {
     tok_ids hist;           /* template rendering of the last conversation + our answer (no generation prompt) */
     int hist_ok;            /* the state ends with that answer (clean finish) */
     snapshot *snap; int nsnap; size_t snap_bytes; uint64_t clock;
+    parked park[MAX_PARK]; size_t park_budget, park_used;
     time_t t0;
     uint64_t req_id;
 } G;
@@ -371,6 +387,103 @@ static void ids_copy(tok_ids *dst, const int32_t *src, size_t n) {
     for (size_t i = 0; i < n; i++) tok_ids_push(dst, src[i]);
 }
 static int ids_prefix(const tok_ids *p, const tok_ids *of) { return p->n <= of->n && !memcmp(p->ids, of->ids, 4 * p->n); }
+
+/* how much of the GPU state a prompt can reuse: 0 reset, 1 answer-hist, 2 ctx extension, 3 snapshot */
+static void live_reuse(const tok_ids *pr, int *mode, size_t *reuse, int *si) {
+    *mode = 0; *reuse = 0; *si = -1;
+    if (G.hist_ok && G.hist.n && pr->n > G.hist.n && ids_prefix(&G.hist, pr)) {
+        size_t j = G.hist.n; while (j > 0 && G.hist.ids[j - 1] != TOK_IM_END) j--;
+        if (j > 0) { *mode = 1; *reuse = G.ctx.n; }
+    }
+    if (!*mode && G.ctx.n && pr->n > G.ctx.n && ids_prefix(&G.ctx, pr)) { *mode = 2; *reuse = G.ctx.n; }
+    for (int i = 0; i < G.nsnap; i++) {
+        snapshot *x = &G.snap[i];
+        /* the KV cache is not in the snapshot: positions < toks.n must still hold this history (prefix of ctx) */
+        if (x->toks.n && x->toks.n <= pr->n && x->toks.n > *reuse && ids_prefix(&x->toks, pr) && ids_prefix(&x->toks, &G.ctx)) {
+            *si = i; *reuse = x->toks.n; *mode = 3;
+        }
+    }
+}
+
+/* ---- parked conversations */
+static size_t park_bytes(int cap) { return qw_kv_host_bytes(G.m, G.s, cap) + G.snap_bytes; }
+static void park_drop(parked *p) {
+    if (p->kv) cudaFreeHost(p->kv);
+    if (p->snap) cudaFreeHost(p->snap);
+    G.park_used -= p->bytes;
+    p->kv = p->snap = NULL; p->cap = 0; p->bytes = 0; p->kv_n = p->mtp_n = 0;
+    p->toks.n = 0; p->hist.n = 0; p->hist_ok = 0;
+}
+/* tokens of the conversation a prompt continues from parked slot i (0 = none) */
+static size_t park_match(const parked *p, const tok_ids *pr) {
+    if (!p->toks.n) return 0;
+    if (p->hist_ok && p->hist.n && pr->n > p->hist.n && ids_prefix(&p->hist, pr)) return p->toks.n;
+    if (pr->n > p->toks.n && ids_prefix(&p->toks, pr)) return p->toks.n;
+    return 0;
+}
+/* park the GPU state's conversation (never evicting slot `keep`); returns the bytes copied or -1 */
+static long park_live(int keep) {
+    qw_model *m = G.m; qw_state *s = G.s;
+    const int n = (int)G.ctx.n, mn = qw_n_mtp(s);
+    if (!G.park_budget || n < PARK_MIN || n != s->n_past) return -1;
+    int w = -1;
+    for (int i = 0; i < MAX_PARK; i++)
+        if (i != keep && G.park[i].toks.n && ids_prefix(&G.park[i].toks, &G.ctx) && (w < 0 || G.park[i].toks.n > G.park[w].toks.n)) w = i;
+    for (int i = 0; i < MAX_PARK; i++)   /* older copies of this conversation */
+        if (i != keep && i != w && G.park[i].toks.n && ids_prefix(&G.park[i].toks, &G.ctx)) park_drop(&G.park[i]);
+    const int need = n > mn ? n : mn;
+    int a = 0, ma = 0;
+    if (w >= 0 && need <= G.park[w].cap) {
+        parked *p = &G.park[w];
+        if (p->toks.n == G.ctx.n) {   /* already parked as it is: only the answer rendering may be new */
+            ids_copy(&p->hist, G.hist.ids, G.hist.n); p->hist_ok = G.hist_ok; p->used = ++G.clock;
+            return 0;
+        }
+        a = p->kv_n; ma = p->mtp_n;
+    } else {
+        if (w >= 0) park_drop(&G.park[w]);
+        int cap = need + (need / 4 < 32768 ? need / 4 : 32768) + 8192;   /* room to grow before the next reallocation */
+        cap = (cap + 16383) & ~16383;
+        if (cap > s->max_ctx) cap = s->max_ctx & ~3;
+        size_t bytes = park_bytes(cap);
+        if (bytes > G.park_budget) { cap = (need + 3) & ~3; bytes = park_bytes(cap); }
+        if (bytes > G.park_budget) return -1;
+        for (;;) {   /* room: a free slot and the budget (evict least recently used) */
+            int fr = -1, lru = -1;
+            for (int i = 0; i < MAX_PARK; i++) {
+                if (!G.park[i].toks.n) { if (fr < 0) fr = i; continue; }
+                if (i != keep && (lru < 0 || G.park[i].used < G.park[lru].used)) lru = i;
+            }
+            if (fr >= 0 && G.park_used + bytes <= G.park_budget) { w = fr; break; }
+            if (lru < 0) return -1;
+            park_drop(&G.park[lru]);
+        }
+        parked *p = &G.park[w];
+        if (cudaMallocHost(&p->snap, G.snap_bytes) != cudaSuccess) { p->snap = NULL; return -1; }
+        if (cudaMallocHost(&p->kv, bytes - G.snap_bytes) != cudaSuccess) { cudaFreeHost(p->snap); p->snap = p->kv = NULL; return -1; }
+        p->cap = cap; p->bytes = bytes; G.park_used += bytes;
+    }
+    parked *p = &G.park[w];
+    if (qw_snapshot_save(m, s, p->snap) || qw_kv_save(m, s, p->kv, p->cap, a, n, ma, mn)) { park_drop(p); return -1; }
+    ids_copy(&p->toks, G.ctx.ids, G.ctx.n);
+    ids_copy(&p->hist, G.hist.ids, G.hist.n); p->hist_ok = G.hist_ok;
+    p->kv_n = n; p->mtp_n = mn; p->used = ++G.clock;
+    return (long)(qw_kv_host_bytes(m, s, (n - (a & ~3) + 3) & ~3) + G.snap_bytes);
+}
+/* load parked slot i into the GPU state (the current one must already be parked or be disposable); 0 ok */
+static int park_restore(int i) {
+    qw_model *m = G.m; qw_state *s = G.s;
+    parked *p = &G.park[i];
+    if (qw_snapshot_restore(m, s, p->snap) || qw_kv_restore(m, s, p->kv, p->cap, 0, p->kv_n, 0, p->mtp_n)
+        || s->n_past != p->kv_n) {
+        qw_reset(m, s); G.ctx.n = 0; G.hist.n = 0; G.hist_ok = 0;
+        return -1;
+    }
+    ids_copy(&G.ctx, p->toks.ids, p->toks.n);
+    ids_copy(&G.hist, p->hist.ids, p->hist.n); G.hist_ok = p->hist_ok;
+    p->used = ++G.clock;
+    return 0;
+}
 
 /* ================================================================ chat completion */
 typedef struct {
@@ -716,7 +829,22 @@ static void handle_chat(int fd, http_req *rq) {
     }
 
     /* ================= model section */
-    pthread_mutex_lock(&G.mu);
+    /* wait for the model; keep the client (and proxies) alive meanwhile, give up if it leaves */
+    const double t_q0 = now_s();
+    for (;;) {
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 5;
+        int e = pthread_mutex_timedlock(&G.mu, &ts);
+        if (!e) break;
+        if (e != ETIMEDOUT) { pthread_mutex_lock(&G.mu); break; }
+        if (peer_gone(fd)) R.aborted = 1;
+        else { char what[64]; snprintf(what, sizeof what, "queued %.0f s", now_s() - t_q0); keepalive(&R, what); }
+        if (R.aborted) {
+            fprintf(stderr, "[%s] prompt %zu tok | client gone while queued (%.0f s)\n", R.id, pr.n, now_s() - t_q0);
+            tok_ids_free(&pr); jfree(root);
+            return;
+        }
+    }
+    const double t_queue = now_s() - t_q0;
     qw_model *m = G.m; qw_state *s = G.s;
     double t_start = now_s();
     /* ---- reuse */
@@ -724,16 +852,24 @@ static void handle_chat(int fd, http_req *rq) {
     int mode = 0;   /* 0 reset, 1 answer-hist, 2 ctx extension, 3 snapshot */
     int si = -1;
     tok_ids feed = {0};
-    if (G.hist_ok && G.hist.n && pr.n > G.hist.n && ids_prefix(&G.hist, &pr)) {
-        size_t j = G.hist.n; while (j > 0 && G.hist.ids[j - 1] != TOK_IM_END) j--;
-        if (j > 0) { mode = 1; reuse = G.ctx.n; }
-    }
-    if (!mode && G.ctx.n && pr.n > G.ctx.n && ids_prefix(&G.ctx, &pr)) { mode = 2; reuse = G.ctx.n; }
-    for (int i = 0; i < G.nsnap; i++) {
-        snapshot *x = &G.snap[i];
-        /* the KV cache is not in the snapshot: positions < toks.n must still hold this history (prefix of ctx) */
-        if (x->toks.n && x->toks.n <= pr.n && x->toks.n > reuse && ids_prefix(&x->toks, &pr) && ids_prefix(&x->toks, &G.ctx)) {
-            si = i; reuse = x->toks.n; mode = 3;
+    live_reuse(&pr, &mode, &reuse, &si);
+    /* ---- parked conversations: bring back the one this prompt continues; park the current one before it is lost */
+    long park_b = -1; int park_n = 0, rest_n = 0, rest_slot = -1; double t_park = 0, t_rest = 0;
+    {
+        int pk = -1; size_t pk_reuse = 0;
+        for (int i = 0; i < MAX_PARK; i++) { size_t r = park_match(&G.park[i], &pr); if (r > pk_reuse) { pk = i; pk_reuse = r; } }
+        const int switching = pk >= 0 && pk_reuse > reuse + 1024;
+        const int losing = (mode == 0 || mode == 3) && G.ctx.n >= reuse + PARK_MIN;
+        if (switching || losing) {
+            double t0 = now_s(); park_n = (int)G.ctx.n;
+            park_b = park_live(switching ? pk : -1);
+            t_park = now_s() - t0;
+        }
+        if (switching) {
+            double t0 = now_s();
+            if (!park_restore(pk)) { rest_n = (int)G.ctx.n; rest_slot = pk; }
+            t_rest = now_s() - t0;
+            live_reuse(&pr, &mode, &reuse, &si);
         }
     }
     if (mode == 1) {
@@ -885,9 +1021,18 @@ static void handle_chat(int fd, http_req *rq) {
     /* ================= end of model section */
 
     const int n_reason = n_think;
-    fprintf(stderr, "[%s] prompt %zu tok (reused %zu, mode %d) prefill %zu tok %.0f tok/s | gen %d tok %.1f tok/s | %s%s%s | %.2f s\n",
+    char pk[200] = "";
+    {
+        int o = 0;
+        if (t_queue > 0.5) o += snprintf(pk + o, sizeof pk - o, " | queued %.1f s", t_queue);
+        if (park_b > 0) o += snprintf(pk + o, sizeof pk - o, " | parked %d tok (%.0f MB) %.2f s", park_n, park_b / 1e6, t_park);
+        else if (park_b < 0 && park_n >= PARK_MIN) o += snprintf(pk + o, sizeof pk - o, " | not parked (%d tok)", park_n);
+        if (rest_slot >= 0) o += snprintf(pk + o, sizeof pk - o, " | restored %d tok from slot %d %.2f s", rest_n, rest_slot, t_rest);
+        (void)o;
+    }
+    fprintf(stderr, "[%s] prompt %zu tok (reused %zu, mode %d) prefill %zu tok %.0f tok/s | gen %d tok %.1f tok/s | %s%s%s | %.2f s%s\n",
             R.id, pr.n, reuse, mode, fed, fed / (t_pf1 - t_pf0 + 1e-9), n, n / (t_g1 - t_g0 + 1e-9), finish,
-            R.aborted ? " (client gone)" : "", fail ? " (FAILED)" : "", now_s() - t_start);
+            R.aborted ? " (client gone)" : "", fail ? " (FAILED)" : "", now_s() - t_start, pk);
     if (fail && !R.stream) {
         if (R.early) { const char *e = "{\"error\":{\"message\":\"generation failed\",\"type\":\"server_error\",\"code\":null}}";
                        send_all(fd, e, strlen(e)); }
@@ -983,6 +1128,7 @@ int qw_serve(qw_model *m, qw_state *s, tokenizer *tk, const qw_server_cfg *cfg) 
     G.snap = calloc((size_t)(G.nsnap ? G.nsnap : 1), sizeof *G.snap);
     for (int i = 0; i < G.nsnap; i++)
         if (cudaMallocHost(&G.snap[i].mem, G.snap_bytes) != cudaSuccess) { G.nsnap = i; break; }
+    G.park_budget = (size_t)(cfg->park_mb > 0 ? cfg->park_mb : 0) << 20;
     qw_reset(m, s);
 
     int ls = socket(AF_INET, SOCK_STREAM, 0);
@@ -994,9 +1140,9 @@ int qw_serve(qw_model *m, qw_state *s, tokenizer *tk, const qw_server_cfg *cfg) 
     if (inet_pton(AF_INET, cfg->host, &a.sin_addr) != 1) { fprintf(stderr, "server: bad host %s\n", cfg->host); return 1; }
     if (bind(ls, (struct sockaddr *)&a, sizeof a)) { perror("bind"); return 1; }
     if (listen(ls, 64)) { perror("listen"); return 1; }
-    fprintf(stderr, "qw4 server: http://%s:%d/v1  model \"%s\"  ctx %d  snapshots %d x %.0f MB  auth %s\n",
-            cfg->host, cfg->port, G.cfg.model_name, s->max_ctx, G.nsnap, G.snap_bytes / 1e6,
-            cfg->api_key && *cfg->api_key ? "on" : "OFF");
+    fprintf(stderr, "qw4 server: http://%s:%d/v1  model \"%s\"  ctx %d  snapshots %d x %.0f MB  park %zu MB (%.1f KB/token)  auth %s\n",
+            cfg->host, cfg->port, G.cfg.model_name, s->max_ctx, G.nsnap, G.snap_bytes / 1e6, G.park_budget >> 20,
+            qw_kv_host_bytes(m, s, 4096) / 4096.0 / 1024.0, cfg->api_key && *cfg->api_key ? "on" : "OFF");
     for (;;) {
         int fd = accept(ls, NULL, NULL);
         if (fd < 0) { if (errno == EINTR) continue; perror("accept"); continue; }
