@@ -94,6 +94,9 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--allow-incomplete", action="store_true", help="run even if <rq>.done lists missing tensors")
     ap.add_argument("--out", default=None, help="default tests/ref/real/golden/<case>_<dtype>")
+    ap.add_argument("--image-embeds", default=None, help="fp32 [n][2048] image embeddings: the single <|image_pad|> "
+                    "of the prompt becomes n image tokens (Qwen get_rope_index 3D positions)")
+    ap.add_argument("--image-grid", default=None, help="LLM grid H,W of --image-embeds (H*W = n)")
     a = ap.parse_args()
 
     R.setup_determinism()
@@ -129,6 +132,31 @@ def main():
     plan = [dict(name="f00", kind="prefill", n_past=0, toks=prompt, row0=keep_from, lrow0=logits_from)]
     for k, tok in enumerate(decode):
         plan.append(dict(name=f"f{k + 1:02d}", kind="decode", n_past=len(prompt) + k, toks=[tok], row0=0, lrow0=0))
+    img = None
+    rope3 = None   # [3][T] prompt positions
+    if a.image_embeds:
+        lh, lw = (int(x) for x in a.image_grid.split(","))
+        img = np.fromfile(a.image_embeds, dtype=np.float32).reshape(-1, 2048)
+        assert img.shape[0] == lh * lw
+        PAD = 248056
+        k = prompt.index(PAD)
+        prompt = prompt[:k] + [PAD] * (lh * lw) + prompt[k + 1:]
+        plan[0]["toks"] = prompt
+        for i, f in enumerate(plan[1:]):
+            f["n_past"] = len(prompt) + i
+        r = []
+        for t in range(k):
+            r.append((t, t, t))
+        for i in range(lh):
+            for j in range(lw):
+                r.append((k, k + i, k + j))
+        nxt = k + max(lh, lw)
+        for t in range(k + lh * lw, len(prompt)):
+            r.append((nxt, nxt, nxt)); nxt += 1
+        rope3 = np.array(r, dtype=np.int64).T
+        rdelta = len(prompt) - nxt
+        img_rows = (k, k + lh * lw)
+        print(f"[ref] image: {lh}x{lw} tokens at {k}, rope delta {rdelta}", flush=True)
     for f in plan:
         f["ids"] = torch.tensor([f["toks"]], dtype=torch.long, device=dev)
         f["tensors"] = {}
@@ -149,8 +177,15 @@ def main():
     for f in plan:
         x = torch.from_numpy(np.stack([rows[t] for t in f["toks"]]))[None].to(dev, dtype)
         T = x.shape[1]
+        if img is not None and f["kind"] == "prefill":
+            x[0, img_rows[0]:img_rows[1]] = torch.from_numpy(img).to(dev, dtype)
         store(f, {"embed": x[0, f["row0"]:].float().cpu().numpy()})
         pos = (torch.arange(T, device=dev) + f["n_past"]).view(1, 1, -1).expand(4, 1, -1)[1:]
+        if img is not None:
+            if f["kind"] == "prefill":
+                pos = torch.from_numpy(rope3).to(dev).view(3, 1, -1)
+            else:
+                pos = pos - rdelta
         f["pe"] = rot(x, pos)
         f["x"] = x
         f["h"] = x.repeat(1, 1, cfg.hc_count)

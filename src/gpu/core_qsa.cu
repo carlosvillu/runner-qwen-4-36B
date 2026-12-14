@@ -36,6 +36,12 @@ static __global__ void __launch_bounds__(128) k_qsa_prep(QsaArgs A, const int32_
     __shared__ float sm[4];
     const int bx = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int pos = (d_pos ? *d_pos : P) + t;
+    const int rd = A.st.rdelta ? *A.st.rdelta : 0;
+    int rt = pos - rd, rh = rt, rw = rt;
+    if (!d_pos && A.st.rpos3) {
+        const int32_t *r = A.st.rpos3 + 3 * (size_t)(pos - A.st.rpos_p0);
+        rt = r[0]; rh = r[1]; rw = r[2];
+    }
     if (bx < 18) {
         /* 256-dim heads: q (0..15) or k (16, 17) */
         const bool isq = bx < 16;
@@ -47,7 +53,7 @@ static __global__ void __launch_bounds__(128) k_qsa_prep(QsaArgs A, const int32_
         x[d] = v0 * r * (1.0f + nw[d]);
         x[d + 128] = v1 * r * (1.0f + nw[d + 128]);
         __syncthreads();
-        if (d < 32) qw_rope_pair_smem(x, pos, d);
+        if (d < 32) qw_rope_pair_smem3(x, rt, rh, rw, d);
         __syncthreads();
         if (isq) {
             if (A.q32) {
@@ -79,7 +85,7 @@ static __global__ void __launch_bounds__(128) k_qsa_prep(QsaArgs A, const int32_
         const float ss = block_sum<4>(v0 * v0, sm);
         x[d] = v0 * rsqrtf(ss / 128.0f + QW_RMS_EPS) * (1.0f + A.w.iq_norm[d]);
         __syncthreads();
-        if (d < 32) qw_rope_pair_smem(x, pos, d);
+        if (d < 32) qw_rope_pair_smem3(x, rt, rh, rw, d);
         __syncthreads();
         A.qi[((size_t)t * 4 + e) * 128 + d] = x[d];
     } else {
@@ -93,7 +99,7 @@ static __global__ void __launch_bounds__(128) k_qsa_prep(QsaArgs A, const int32_
             const float ss = block_sum<4>(m * m, sm);
             x[d] = m * rsqrtf(ss / 128.0f + QW_RMS_EPS) * (1.0f + A.w.ik_norm[d]);
             __syncthreads();
-            if (d < 32) qw_rope_pair_smem(x, 4 * G, d);
+            if (d < 32) qw_rope_pair_smem(x, 4 * G - rd, d);   /* decode: the group start is text */
             __syncthreads();
             if (d < 64) store_f16x2(A.st.ik + (size_t)G * 128 + 2 * d, x[2 * d], x[2 * d + 1]);
         }
@@ -117,7 +123,13 @@ static __global__ void __launch_bounds__(128) k_qsa_pool(QsaArgs A, int P, int T
     const float ss = block_sum<4>(m * m, sm);
     x[d] = m * rsqrtf(ss / 128.0f + QW_RMS_EPS) * (1.0f + A.w.ik_norm[d]);
     __syncthreads();
-    if (d < 32) qw_rope_pair_smem(x, 4 * G, d);
+    if (A.st.rpos3) {
+        const int32_t *r = A.st.rpos3 + 3 * (size_t)(4 * G - A.st.rpos_p0);
+        if (d < 32) qw_rope_pair_smem3(x, r[0], r[1], r[2], d);
+    } else {
+        const int rd = A.st.rdelta ? *A.st.rdelta : 0;
+        if (d < 32) qw_rope_pair_smem(x, 4 * G - rd, d);
+    }
     __syncthreads();
     if (d < 64) store_f16x2(A.st.ik + (size_t)G * 128 + 2 * d, x[2 * d], x[2 * d + 1]);
 }

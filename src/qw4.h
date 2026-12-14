@@ -153,6 +153,14 @@ typedef struct {
     float *draft_logits;                  /* [2][draft_vocab] */
     int32_t *draft_host, *draft_dev;      /* mapped [2] draft argmax */
     cudaGraphExec_t g_verify[18], g_mtp[4]; int g_verify_ok[18], g_mtp_ok[4];
+    /* images: M-RoPE positions.  Rope position of a text row (and of every decode row) = slot - rdelta;
+     * image rows get 3D positions in qw_prefill_mm.  mm_tail_slot (or -1): slot whose rope position
+     * mm_tail_rpos is not the text formula (the start of the incomplete indexer group, see k_qsa_pool). */
+    int rdelta; int32_t *d_rdelta;
+    int mm_tail_slot; int32_t mm_tail_rpos[3];
+    int32_t *pf_rpos;                     /* dev [pf_max + 4][3] rope positions of a prefill chunk */
+    float *mm_emb_host, *mm_emb_dev;      /* mapped [pf_max][2048] image embedding rows of a chunk */
+    int32_t *mm_rows_host, *mm_rows_dev;  /* mapped [pf_max] their rows in the chunk */
     /* stats */
     uint64_t *exp_count;                  /* host [L*E] activation counts (profiling) */
     int profile;
@@ -178,6 +186,25 @@ int  qw_place_experts(qw_model *m, const qw_opts *o);
 void qw_reset(qw_model *m, qw_state *s);
 /* Prefill T tokens; on return logits of the LAST token are in s->logits. */
 int  qw_prefill(qw_model *m, qw_state *s, const int32_t *toks, int T);
+/* ---- images.  An image of n_tokens LLM tokens appears in the prompt as n_tokens consecutive "image
+ * tokens" QW_IMG_TOK(key, 0 .. n_tokens-1) (negative ids; key = image hash, so that equal prompts have equal
+ * ids and the prefix caches work).  The forward runs them as <|image_pad|> with the image's embedding rows.
+ * A run of image tokens must start at index 0 of its image within one call. */
+#define QW_IMG_TOK(key, idx) ((int32_t)(-1 - (int32_t)((((uint32_t)(key) & 0x7FFFFu) << 12) | (uint32_t)(idx))))
+#define QW_IMG_MAX_TOKENS 4096
+#define QW_TOK_IMAGE_PAD 248056
+static inline uint32_t qw_img_tok_key(int32_t t) { return ((uint32_t)(-1 - t)) >> 12; }
+static inline int qw_img_tok_idx(int32_t t) { return (int)(((uint32_t)(-1 - t)) & 4095u); }
+typedef struct {
+    uint32_t key;            /* low 19 bits used */
+    int gh, gw;              /* vision patch grid (LLM grid gh/2 x gw/2), n_tokens = gh*gw/4 */
+    const float *emb;        /* host fp32 [n_tokens][2048], NULL if none of its tokens is fed */
+} qw_mm_image;
+/* prefill with image tokens; images: every image whose tokens appear in toks (by key). 0 = ok, -1 error,
+ * -2 bad image token sequence (unknown key, missing embeddings, run not starting at index 0) */
+int  qw_prefill_mm(qw_model *m, qw_state *s, const int32_t *toks, int T, const qw_mm_image *imgs, int nimg);
+/* vision tower scratch lent from the prefill buffers (vision.h); 0 = ok */
+int  qw_vis_scratch_lend(qw_model *m, qw_state *s, size_t unit_bytes, void *sc /* qw_vis_scratch * */);
 /* Decode one token; logits in s->logits (device). */
 int  qw_decode(qw_model *m, qw_state *s, int32_t tok);
 /* Copy logits to host (vocab floats). */

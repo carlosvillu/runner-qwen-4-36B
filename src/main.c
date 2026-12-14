@@ -28,6 +28,7 @@ static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 
 #include "sample.h"
 #include "server.h"
+#include "vision.h"
 
 static int32_t sample(qw_model *m, qw_state *s, sampler *sp) { return sample_l(m, s, sp, s->logits); }
 typedef struct { qw_model *m; qw_state *s; sampler *sp; } spec_ctx;
@@ -127,7 +128,55 @@ static void usage(void) {
         "  --bench [-pp N] [-tg N]   --ppl FILE   --profile OUT --text-file F\n"
         "  --ids LIST --dump DIR [--decode-steps K]   -v verbose\n"
         "  --spec / --no-spec  MTP speculative decoding, on by default for chat (up to 2 drafts/step; --spec-n 1)\n"
-        "  --draft-vocab N   lm_head rows used for drafting [65536]\n");
+        "  --draft-vocab N   lm_head rows used for drafting [65536]\n"
+        "  --image FILE      image for -p (or replaces <|image_pad|> in --ids)   --vis-max-px N  cap resized image area\n"
+        "  --vision PATH     vision weights [DIR/vision/visual.safetensors]      --no-vision\n");
+}
+
+/* ---- images on the command line (--image FILE): the vision tower borrows the prefill scratch */
+static qw_vision *g_vis; static qw_vis_scratch g_vsc; static int g_vis_maxpx;
+/* replaces the first <|image_pad|> of ids by the image's tokens (or inserts the image span after the last
+ * "<|im_start|>user\n" when ids has none) and encodes the image; 0 = ok */
+static int cli_image(tokenizer *tk, qw_model *m, qw_state *s, const char *path, tok_ids *ids, qw_mm_image *mi) {
+    size_t len; uint8_t *data = (uint8_t *)read_file(path, &len);
+    if (!data) return -1;
+    qw_image img; char err[256];
+    if (qw_image_load(data, len, g_vis_maxpx, &img, err, sizeof err)) { fprintf(stderr, "%s: %s\n", path, err); return -1; }
+    const uint32_t key = (uint32_t)(img.hash ^ (img.hash >> 32)) & 0x7FFFFu;
+    free(data);
+    float *emb = malloc(sizeof(float) * (size_t)img.n_tokens * QW_HIDDEN);
+    if (qw_vis_encode(g_vis, &g_vsc, &img, emb, s->st)) { fprintf(stderr, "vision encode failed\n"); return -1; }
+    fprintf(stderr, "[image %s: %dx%d patches -> %d tokens, encoded in %.0f ms (%.0f ms waiting on weights)]\n", path,
+            img.gh, img.gw, img.n_tokens, qw_vis_t[0] * 1e3, qw_vis_t[1] * 1e3);
+    if (getenv("QW_IMG_DUMP")) { FILE *f = fopen(getenv("QW_IMG_DUMP"), "wb"); fwrite(emb, 4, (size_t)img.n_tokens * QW_HIDDEN, f); fclose(f); }
+    *mi = (qw_mm_image){ key, img.gh, img.gw, emb };
+    size_t at = ids->n;
+    for (size_t i = 0; i < ids->n; i++) if (ids->ids[i] == TOK_IMAGE_PAD) { at = i; break; }
+    tok_ids o = {0};
+    if (at == ids->n) {
+        tok_ids u = {0}, sp = {0};
+        tok_encode(tk, "<|im_start|>user\n", strlen("<|im_start|>user\n"), 1, &u);
+        tok_encode(tk, "<|vision_start|><|image_pad|><|vision_end|>", strlen("<|vision_start|><|image_pad|><|vision_end|>"), 1, &sp);
+        size_t pos = ids->n;
+        for (size_t i = 0; i + u.n <= ids->n; i++) if (!memcmp(ids->ids + i, u.ids, 4 * u.n)) pos = i + u.n;
+        if (pos == ids->n) { fprintf(stderr, "--image: no user turn\n"); return -1; }
+        for (size_t i = 0; i < pos; i++) tok_ids_push(&o, ids->ids[i]);
+        for (size_t i = 0; i < sp.n; i++) tok_ids_push(&o, sp.ids[i]);
+        for (size_t i = pos; i < ids->n; i++) tok_ids_push(&o, ids->ids[i]);
+        tok_ids_free(&u); tok_ids_free(&sp);
+        tok_ids_free(ids); *ids = o; o = (tok_ids){0};
+        for (size_t i = 0; i < ids->n; i++) if (ids->ids[i] == TOK_IMAGE_PAD) { at = i; break; }
+    }
+    size_t run = 1;   /* an already expanded run of n_tokens pads (golden token lists) is replaced as a whole */
+    while (at + run < ids->n && ids->ids[at + run] == TOK_IMAGE_PAD) run++;
+    if (run != (size_t)img.n_tokens) run = 1;
+    for (size_t i = 0; i < at; i++) tok_ids_push(&o, ids->ids[i]);
+    for (int t = 0; t < img.n_tokens; t++) tok_ids_push(&o, QW_IMG_TOK(key, t));
+    for (size_t i = at + run; i < ids->n; i++) tok_ids_push(&o, ids->ids[i]);
+    tok_ids_free(ids); *ids = o;
+    qw_image_free(&img);
+    (void)m;
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -140,6 +189,7 @@ int main(int argc, char **argv) {
     int n_max = 4096, bench = 0, pp = 512, tg = 128, show_think = 0, decode_steps = 0;
     sampler sp = { 1.0f, 0.95f, 0.0f, 20, 0 };
     int temp_set = 0;
+    const char *image_file = NULL, *vision_path = NULL; int no_vision = 0, vis_max_px = 0;
     qw_opts o = { 16384, 0, NULL, 8, -1, 0, 0, 65536, NULL, 0 };
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -192,6 +242,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--park-mb")) park_mb = atoi(NEXT);
         else if (!strcmp(a, "--spec-n")) o.spec = atoi(NEXT) == 1 ? 1 : 2;
         else if (!strcmp(a, "--draft-vocab")) o.draft_vocab = atoi(NEXT);
+        else if (!strcmp(a, "--image")) image_file = NEXT;
+        else if (!strcmp(a, "--vision")) vision_path = NEXT;
+        else if (!strcmp(a, "--no-vision")) no_vision = 1;
+        else if (!strcmp(a, "--vis-max-px")) vis_max_px = atoi(NEXT);
         else { usage(); return 1; }
     }
     /* chat / completion: MTP speculative decoding by default (exact: same output distribution) */
@@ -217,6 +271,20 @@ int main(int argc, char **argv) {
     if (o.verbose) { size_t f0, t0; CK(cudaMemGetInfo(&f0, &t0)); fprintf(stderr, "VRAM before state: %.2f GiB free\n", f0 / 1073741824.0); }
     if (qw_state_init(&m, &s, &o)) return 1;
     if (o.spec && qw_spec_init(&m, &s, o.spec)) return 1;
+    if ((serve || image_file) && !no_vision) {
+        char vp[1024];
+        snprintf(vp, sizeof vp, "%s/vision/visual.safetensors", dir);
+        g_vis = qw_vis_open(vision_path ? vision_path : vp, o.verbose || image_file);
+        if (g_vis) {
+            qw_vis_scratch_lend(&m, &s, qw_vis_unit_bytes(g_vis), &g_vsc);
+            const int mp = qw_vis_max_patches(&g_vsc);
+            g_vis_maxpx = mp * 256;
+            if (vis_max_px > 0 && vis_max_px < g_vis_maxpx) g_vis_maxpx = vis_max_px;
+            if (o.verbose || image_file || serve) fprintf(stderr, "vision: up to %d patches (%d tokens, %.2f Mpx) per image, no VRAM of its own\n",
+                                                 g_vis_maxpx / 256, g_vis_maxpx / 1024, g_vis_maxpx / 1e6);
+        }
+        if (image_file && !g_vis) return 1;
+    }
     if (qw_place_experts(&m, &o)) return 1;
     qw_reset(&m, &s);
     if (o.verbose) fprintf(stderr, "loaded in %.1f s\n", now_s() - t0);
@@ -226,7 +294,14 @@ int main(int argc, char **argv) {
         int32_t *ids; int n = parse_ids(ids_s, &ids);
         int32_t *dec = NULL; int ndec = dec_s ? parse_ids(dec_s, &dec) : 0;
         qw_debug_dump = dump_dir != NULL; qw_debug_dir = dump_dir;
-        if (qw_prefill(&m, &s, ids, n)) return 1;
+        if (image_file) {
+            char e2[256]; tokenizer *tk0 = tok_load(NULL, e2, sizeof e2);
+            tok_ids v = {0}; for (int i = 0; i < n; i++) tok_ids_push(&v, ids[i]);
+            qw_mm_image mi;
+            if (!tk0 || cli_image(tk0, &m, &s, image_file, &v, &mi)) return 1;
+            ids = v.ids; n = (int)v.n;
+            if (qw_prefill_mm(&m, &s, ids, n, &mi, 1)) return 1;
+        } else if (qw_prefill(&m, &s, ids, n)) return 1;
         float *lg = malloc(4 * (size_t)m.vocab);
         qw_get_logits(&m, &s, lg);
         int best = 0; for (int i = 1; i < m.vocab; i++) if (lg[i] > lg[best]) best = i;
@@ -386,7 +461,7 @@ int main(int argc, char **argv) {
             if (!key) return 1;
             while (kl && (key[kl - 1] == '\n' || key[kl - 1] == '\r' || key[kl - 1] == ' ')) key[--kl] = 0;
         } else if (getenv("QW_API_KEY")) key = strdup(getenv("QW_API_KEY"));
-        qw_server_cfg sc = { host, port, key, model_name, n_snap, TOK_EFFORT_HIGH, o.verbose, park_mb };
+        qw_server_cfg sc = { host, port, key, model_name, n_snap, TOK_EFFORT_HIGH, o.verbose, park_mb, g_vis, &g_vsc, g_vis_maxpx };
         if (effort_s) {
             if (!strcmp(effort_s, "off")) sc.default_effort = TOK_EFFORT_OFF;
             else if (!strcmp(effort_s, "low")) sc.default_effort = TOK_EFFORT_LOW;
@@ -485,6 +560,11 @@ int main(int argc, char **argv) {
         msgs[nmsg].role = "user"; msgs[nmsg].content = user; nmsg++;
         tok_ids pr = {0};
         if (tok_chat_encode(tk, msgs, nmsg, &co, &pr, err, sizeof err)) { fprintf(stderr, "chat: %s\n", err); return 1; }
+        static qw_mm_image cli_mi; static int cli_has_img;
+        if (image_file && prompt) {
+            if (cli_image(tk, &m, &s, image_file, &pr, &cli_mi)) return 1;
+            cli_has_img = 1;
+        }
         /* tokens to feed: normally only the new turn. The state holds the ids the model really
          * generated (re-encoding the answer text may tokenize differently), so the suffix is
          * taken from the template: pr = hist1 + new_turn, and from hist1 we take everything
@@ -503,7 +583,7 @@ int main(int argc, char **argv) {
             for (size_t i = c; i < pr.n; i++) tok_ids_push(&feed, pr.ids[i]);
         }
         double a = now_s();
-        if (feed.n && qw_prefill(&m, &s, feed.ids, (int)feed.n)) return 1;
+        if (feed.n && qw_prefill_mm(&m, &s, feed.ids, (int)feed.n, &cli_mi, cli_has_img)) return 1;
         double b = now_s();
         for (size_t i = 0; i < feed.n; i++) tok_ids_push(&ctx, feed.ids[i]);
         tok_ids gen = {0};

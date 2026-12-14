@@ -8,6 +8,8 @@
 #define QW_EXPERT_GU_BYTES ((size_t)2 * QW_MOE_INTER * (QW_HIDDEN / QK_K) * sizeof(block_q4_K))
 #define QW_EXPERT_BYTES (QW_EXPERT_GU_BYTES + (size_t)QW_HIDDEN * (QW_MOE_INTER / QK_K) * sizeof(block_q5_K))
 #include "gpu/misc.cuh"
+#include "gpu/vision.cuh"
+#include "vision.h"
 #include "cpu_moe.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +65,7 @@ int qw_state_init(qw_model *m, qw_state *s, const qw_opts *o) {
     CK(cudaEventCreateWithFlags(&s->ev_join, cudaEventDisableTiming));
 
     s->d_pos = dalloc(4);
+    s->d_rdelta = dalloc(4); s->rdelta = 0; s->mm_tail_slot = -1;
     for (int l = 0; l < m->n_layers; l++) {
         if (!m->L[l].is_attn) {
             s->dn[l].conv = dalloc(sizeof(float) * QW_LA_CONV_DIM * 4);
@@ -72,6 +75,7 @@ int qw_state_init(qw_model *m, qw_state *s, const qw_opts *o) {
             s->qsa[l].ik = dalloc((size_t)(s->max_ctx / 4) * QW_IDX_HEAD_DIM * 2);
             s->qsa[l].tail = dalloc(sizeof(float) * 4 * QW_IDX_HEAD_DIM);
             s->qsa[l].max_ctx = s->max_ctx;
+            s->qsa[l].rdelta = s->d_rdelta;
         }
     }
     s->ple_ring = dalloc(sizeof(float) * 9 * QW_HC_HIDDEN);
@@ -109,6 +113,9 @@ int qw_state_init(qw_model *m, qw_state *s, const qw_opts *o) {
     void *dp;
     s->tok_host = halloc_mapped(4 * (size_t)s->pf_max, &dp); s->d_tok = dp;
     s->ple_rows_host = halloc_mapped((size_t)s->pf_max * QW_NGRAM_HEADS * PLE_ROW_BYTES, &dp); s->ple_rows_dev = dp;
+    s->pf_rpos = dalloc(12 * ((size_t)s->pf_max + 4));
+    s->mm_emb_host = halloc_mapped(4 * (size_t)s->pf_max * QW_HIDDEN, &dp); s->mm_emb_dev = dp;
+    s->mm_rows_host = halloc_mapped(4 * (size_t)s->pf_max, &dp); s->mm_rows_dev = dp;
     s->sh_host = halloc_mapped(sizeof(qw_moe_shared_t), &dp); s->sh_dev = dp;
     s->d_seq = dalloc(4);
     /* prefill scratch */
@@ -177,9 +184,11 @@ void qw_reset(qw_model *m, qw_state *s) {
             CK(cudaMemsetAsync(s->qsa[l].tail, 0, sizeof(float) * 4 * QW_IDX_HEAD_DIM, s->st));
         }
     CK(cudaMemsetAsync(s->ple_ring, 0, sizeof(float) * 9 * QW_HC_HIDDEN, s->st));
+    CK(cudaMemsetAsync(s->d_rdelta, 0, 4, s->st));
     CK(cudaStreamSynchronize(s->st));
     if (m->ple_layer >= 0) ple_host_reset(&m->ple);
     s->n_past = 0;
+    s->rdelta = 0; s->mm_tail_slot = -1;
     if (s->spec) {
         CK(cudaMemsetAsync(s->d_mpos, 0, 4, s->st));
         CK(cudaMemsetAsync(s->mtp_qsa.tail, 0, sizeof(float) * 4 * QW_IDX_HEAD_DIM, s->st));
@@ -713,7 +722,9 @@ static void layers_prefill_split(qw_model *m, qw_state *s, int P, int T, const f
     *o_prev = s->pf_o; *winj_prev = s->pf_winj;
 }
 
-static void prefill_chunk(qw_model *m, qw_state *s, const int32_t *toks, int T, int want_logits) {
+/* rp_p0 >= 0: s->pf_rpos holds the rope positions of slots rp_p0 .. P+T-1 (image prompts);
+ * n_img: rows mm_rows_host[0..n_img) of the chunk take the embeddings mm_emb_host (image tokens) */
+static void prefill_chunk(qw_model *m, qw_state *s, const int32_t *toks, int T, int want_logits, int rp_p0, int n_img) {
     cudaStream_t st = s->st;
     const int P = s->n_past;
     memcpy(s->tok_host, toks, 4 * (size_t)T);
@@ -726,13 +737,19 @@ static void prefill_chunk(qw_model *m, qw_state *s, const int32_t *toks, int T, 
     }
     pf_last = pf_now();
     KC(qw_embed_q8_0(m->embed_dev, s->d_tok, T, s->pf_h, st));
+    if (n_img) KC(qw_vis_embed_rows(n_img, s->mm_rows_dev, s->mm_emb_dev, s->pf_h, st));
     DT("embed", -1, s->pf_h, QW_HIDDEN, QW_HC_HIDDEN);
     const float *o_prev = NULL, *winj_prev = NULL;
+    for (int l = 0; l < m->n_layers; l++) {
+        s->qsa[l].rpos3 = rp_p0 >= 0 ? s->pf_rpos : NULL;
+        s->qsa[l].rpos_p0 = rp_p0;
+    }
     if (!qw_debug_dump && T >= s->pf_split_min)
         layers_prefill_split(m, s, P, T, &o_prev, &winj_prev);
     else
         for (int l = 0; l < m->n_layers; l++)
             layer_prefill(m, s, &m->L[l], l, l, &s->dn[l], &s->qsa[l], P, T, s->pf_h, &o_prev, &winj_prev);
+    for (int l = 0; l < m->n_layers; l++) s->qsa[l].rpos3 = NULL;
     if (s->spec) {
         /* MTP rows of this chunk: (H_t, token t+1) for t = P-1 (pending) .. P+T-2; row P+T-1 waits */
         const int dbg = qw_debug_dump; qw_debug_dump = 0;
@@ -999,6 +1016,7 @@ int qw_spec_init(qw_model *m, qw_state *s, int n_draft) {
     s->mtp_qsa.ik = dalloc((size_t)(s->max_ctx / 4) * QW_IDX_HEAD_DIM * 2);
     s->mtp_qsa.tail = dalloc(sizeof(float) * 4 * QW_IDX_HEAD_DIM);
     s->mtp_qsa.max_ctx = s->max_ctx;
+    s->mtp_qsa.rdelta = s->d_rdelta;
     const size_t nS = sizeof(float) * QW_LA_V_HEADS * QW_LA_HEAD_DIM * QW_LA_HEAD_DIM, nc = sizeof(float) * QW_LA_CONV_DIM * 4;
     for (int l = 0; l < m->n_layers; l++)
         if (!m->L[l].is_attn) {
@@ -1105,9 +1123,93 @@ int qw_prefill(qw_model *m, qw_state *s, const int32_t *toks, int T) {
         ple_host_prefetch(&m->ple, rows + (size_t)s->pf_max * QW_NGRAM_HEADS, (T - s->pf_max) * QW_NGRAM_HEADS);
         free(rows);
     }
+    return qw_prefill_mm(m, s, toks, T, NULL, 0);
+}
+
+int qw_prefill_mm(qw_model *m, qw_state *s, const int32_t *toks, int T, const qw_mm_image *imgs, int nimg) {
+    if (s->n_past + T > s->max_ctx) { fprintf(stderr, "context full\n"); return -1; }
+    const int P = s->n_past, P0 = P & ~3;
+    const int32_t *orig = toks;
+    int has_img = 0;
+    for (int i = 0; i < T; i++) if (toks[i] < 0) { has_img = 1; break; }
+    const int use_rp = has_img || s->rdelta != 0 || s->mm_tail_slot >= 0;
+    int32_t *real = NULL, *rp = NULL;
+    const qw_mm_image **img_of = NULL;
+    int r_next = P - s->rdelta;
+    if (use_rp) {
+        /* rope positions of slots P0 .. P+T-1 (Qwen get_rope_index): text rows count up from r_next; an image
+         * of LLM grid lh x lw starting at r gets (r, r + i, r + j) and the next text row is r + max(lh, lw) */
+        real = malloc(4 * (size_t)T);
+        rp = malloc(12 * ((size_t)T + 4));
+        img_of = calloc(T, sizeof *img_of);
+        for (int q = P0; q < P; q++) {
+            int32_t *r = rp + 3 * (q - P0);
+            if (q == s->mm_tail_slot) memcpy(r, s->mm_tail_rpos, 12);
+            else r[0] = r[1] = r[2] = q - s->rdelta;
+        }
+        const qw_mm_image *cur = NULL; int start = 0;
+        for (int i = 0; i < T; i++) {
+            int32_t *r = rp + 3 * (P + i - P0);
+            const int32_t t = toks[i];
+            if (t >= 0) {
+                if (cur) { free(real); free(rp); free(img_of); return -2; }   /* image run cut short */
+                real[i] = t;
+                r[0] = r[1] = r[2] = r_next++;
+                continue;
+            }
+            const uint32_t key = qw_img_tok_key(t);
+            const int idx = qw_img_tok_idx(t);
+            if (idx == 0) {
+                if (cur) { free(real); free(rp); free(img_of); return -2; }
+                for (int k = 0; k < nimg; k++) if ((imgs[k].key & 0x7FFFFu) == key) { cur = &imgs[k]; break; }
+                if (!cur || !cur->emb) { free(real); free(rp); free(img_of); return -2; }
+                start = r_next;
+            } else if (!cur || (cur->key & 0x7FFFFu) != key) { free(real); free(rp); free(img_of); return -2; }
+            const int lw = cur->gw / 2, lh = cur->gh / 2, n = lh * lw;
+            if (idx >= n) { free(real); free(rp); free(img_of); return -2; }
+            real[i] = QW_TOK_IMAGE_PAD;
+            img_of[i] = cur;
+            r[0] = start; r[1] = start + idx / lw; r[2] = start + idx % lw;
+            if (idx == n - 1) { r_next = start + (lh > lw ? lh : lw); cur = NULL; }
+        }
+        if (cur) { free(real); free(rp); free(img_of); return -2; }
+        toks = real;
+    }
+    if (m->ple_layer >= 0 && T > s->pf_max && !getenv("QW_NO_PLE_PREFETCH")) {
+        /* readahead of the PLE rows of every later chunk now: their NVMe reads overlap the first chunks */
+        ple_host_t tmp = m->ple;
+        uint64_t *rows = malloc(sizeof(uint64_t) * (size_t)T * QW_NGRAM_HEADS);
+        ple_host_rows(&tmp, toks, T, rows);
+        ple_host_prefetch(&m->ple, rows + (size_t)s->pf_max * QW_NGRAM_HEADS, (T - s->pf_max) * QW_NGRAM_HEADS);
+        free(rows);
+    }
     for (int i = 0; i < T; i += s->pf_max) {
         int n = T - i < s->pf_max ? T - i : s->pf_max;
-        prefill_chunk(m, s, toks + i, n, i + n == T);
+        int rp_p0 = -1, n_img = 0;
+        if (use_rp) {
+            const int Pc = P + i, p0c = Pc & ~3;
+            rp_p0 = p0c;
+            CK(cudaMemcpyAsync(s->pf_rpos, rp + 3 * (p0c - P0), 12 * (size_t)(Pc + n - p0c), cudaMemcpyHostToDevice, s->st));
+            for (int t = 0; t < n; t++) {
+                const qw_mm_image *im = img_of[i + t];
+                if (!im) continue;
+                s->mm_rows_host[n_img] = t;
+                memcpy(s->mm_emb_host + (size_t)n_img * QW_HIDDEN, im->emb + (size_t)qw_img_tok_idx(orig[i + t]) * QW_HIDDEN,
+                       sizeof(float) * QW_HIDDEN);
+                n_img++;
+            }
+        }
+        prefill_chunk(m, s, toks + i, n, i + n == T, rp_p0, n_img);
+    }
+    if (use_rp) {
+        s->rdelta = P + T - r_next;
+        CK(cudaMemcpyAsync(s->d_rdelta, &s->rdelta, 4, cudaMemcpyHostToDevice, s->st));
+        const int tail = (P + T) & ~3;
+        const int32_t *r = rp + 3 * (tail - P0);
+        if (r[0] == r[1] && r[1] == r[2] && r[0] == tail - s->rdelta) s->mm_tail_slot = -1;
+        else { s->mm_tail_slot = tail; memcpy(s->mm_tail_rpos, r, 12); }
+        CK(cudaStreamSynchronize(s->st));
+        free(real); free(rp); free(img_of);
     }
     return 0;
 }
@@ -1141,6 +1243,9 @@ int qw_snapshot_save(qw_model *m, qw_state *s, void *host) {
     int64_t *hdr = (int64_t *)p;
     hdr[0] = s->n_past; hdr[1] = s->n_mtp; hdr[2] = s->mtp_pending;
     hdr[3] = m->ple_layer >= 0 ? m->ple.ctx[0] : 0; hdr[4] = m->ple_layer >= 0 ? m->ple.ctx[1] : 0;
+    hdr[5] = s->rdelta; hdr[6] = s->mm_tail_slot;
+    hdr[7] = (int64_t)(((uint64_t)(uint32_t)s->mm_tail_rpos[0] & 0x1FFFFF) | (((uint64_t)(uint32_t)s->mm_tail_rpos[1] & 0x1FFFFF) << 21) |
+                       (((uint64_t)(uint32_t)s->mm_tail_rpos[2] & 0x1FFFFF) << 42));
     p += 64;
 #define SV(dev, n) do { CK(cudaMemcpyAsync(p, dev, n, cudaMemcpyDeviceToHost, s->st)); p += (n); } while (0)
     for (int l = 0; l < m->n_layers; l++) {
@@ -1167,6 +1272,9 @@ int qw_snapshot_restore(qw_model *m, qw_state *s, const void *host) {
     CK(cudaStreamSynchronize(s->st));
     s->n_past = (int)hdr[0];
     if (m->ple_layer >= 0) { m->ple.ctx[0] = hdr[3]; m->ple.ctx[1] = hdr[4]; }
+    s->rdelta = (int)hdr[5]; s->mm_tail_slot = (int)hdr[6];
+    for (int i = 0; i < 3; i++) s->mm_tail_rpos[i] = (int32_t)(((uint64_t)hdr[7] >> (21 * i)) & 0x1FFFFF);
+    CK(cudaMemcpyAsync(s->d_rdelta, &s->rdelta, 4, cudaMemcpyHostToDevice, s->st));
     p += 64;
 #define RS(dev, n) do { CK(cudaMemcpyAsync(dev, p, n, cudaMemcpyHostToDevice, s->st)); p += (n); } while (0)
     for (int l = 0; l < m->n_layers; l++) {
@@ -1246,3 +1354,26 @@ int qw_kv_restore(qw_model *m, qw_state *s, const void *host, int cap, int a, in
     return kv_copy(m, s, (void *)host, cap, a, b, ma, mb, 1);
 }
 int qw_n_mtp(const qw_state *s) { return s->spec ? s->n_mtp : 0; }
+
+/* ---- vision tower scratch: the prefill buffers are idle while an image is encoded (between prefills) */
+int qw_vis_scratch_lend(qw_model *m, qw_state *s, size_t unit_bytes, void *scp) {
+    (void)m;
+    qw_vis_scratch *sc = scp;
+    memset(sc, 0, sizeof *sc);
+    const size_t T = (size_t)s->pf_max;
+    sc->x = s->pf_ple_kv;  sc->x_bytes = 4 * T * (QW_HC_HIDDEN + QW_HIDDEN);
+    sc->ln = s->pf_nx;     sc->ln_bytes = 4 * T * QW_HC_HIDDEN;
+    sc->q = s->pf_proj;    sc->q_bytes = 4 * T * PROJ_LD;
+    sc->k = s->pf_h;       sc->k_bytes = 4 * T * QW_HC_HIDDEN;
+    sc->v = s->pf_u;       sc->v_bytes = 4 * T * QW_HC_HIDDEN;
+    if (s->xs_on && (size_t)s->xs_k * QW_EXPERT_BYTES >= unit_bytes) {
+        sc->w[0] = s->xs_buf[0]; sc->w[1] = s->xs_buf[1];
+        sc->w_bytes = (size_t)s->xs_k * QW_EXPERT_BYTES;
+    } else {   /* QW_NO_XS: own stream buffers (VRAM taken from the experts) */
+        sc->w[0] = dalloc(unit_bytes); sc->w[1] = dalloc(unit_bytes);
+        sc->w_bytes = unit_bytes;
+    }
+    sc->small_bytes = 40 * (sc->x_bytes / (4 * 1152));
+    sc->small = dalloc(sc->small_bytes);
+    return 0;
+}

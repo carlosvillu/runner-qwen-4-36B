@@ -153,6 +153,13 @@ typedef struct {
     /* int8 KV (q8, blocks of 32 along the head dim): when ks != NULL, k and v hold int8 [2][max_ctx][256]
      * and ks / vs the fp16 block scales [2][max_ctx][8]. NULL: fp16 KV. */
     uint16_t *ks, *vs;
+    /* RoPE positions (images use 3D M-RoPE positions, text after an image is shifted):
+     *  rdelta: device int32[1], rope position = slot - *rdelta for text rows and decode (NULL = 0).
+     *  rpos3:  prefill only, NULL = text: device int32 [rows][3] (t, h, w) positions of the slots
+     *          rpos_p0 .. P+T-1, rpos_p0 = P & ~3 (row P0 gives the pooled key of a group started before P). */
+    const int32_t *rdelta;
+    const int32_t *rpos3;
+    int rpos_p0;
 } qw_qsa_state;
 
 size_t qw_qsa_decode_ws_bytes(int max_ctx);
