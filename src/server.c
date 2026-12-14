@@ -30,6 +30,7 @@
 #define _GNU_SOURCE
 #include "server.h"
 #include "sample.h"
+#include "vision.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -734,6 +735,100 @@ static void json_array_append(sb *out, const jnode *arr, const char *el, size_t 
     sb_putc(out, ']');
 }
 
+/* ---- images: content parts {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}} (also
+ * "image_url":"data:...", {"type":"image","image":"data:..."}, {"type":"input_image","image_url":"data:..."}).
+ * Each <|image_pad|> the template renders (one per image part, in order) becomes the image's n_tok image
+ * tokens QW_IMG_TOK(key, i); only the images whose tokens are actually prefilled get encoded. */
+typedef struct { uint8_t *data; size_t len; uint32_t key; int gh, gw, n_tok; float *emb; } req_img;
+static int b64v(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+static uint8_t *b64_decode(const char *p, size_t n, size_t *out) {
+    uint8_t *o = malloc(n / 4 * 3 + 4);
+    if (!o) return NULL;
+    size_t k = 0; unsigned acc = 0; int bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        const int c = (unsigned char)p[i];
+        if (c == '=' ) break;
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        const int v = b64v(c);
+        if (v < 0) { free(o); return NULL; }
+        acc = (acc << 6) | (unsigned)v; bits += 6;
+        if (bits >= 8) { bits -= 8; o[k++] = (uint8_t)(acc >> bits); }
+    }
+    *out = k;
+    return o;
+}
+static void free_images(req_img *im, int n) {
+    for (int i = 0; i < n; i++) { free(im[i].data); free(im[i].emb); }
+    free(im);
+}
+static int collect_images(const jnode *msgs, req_img **out, int *nout, char *err, size_t errlen) {
+    req_img *im = NULL; int n = 0, cap = 0;
+    for (int i = 0; i < msgs->n; i++) {
+        const jnode *c = msgs->kid[i]->t == J_OBJ ? jget(msgs->kid[i], "content") : NULL;
+        if (!c || c->t != J_ARR) continue;
+        for (int j = 0; j < c->n; j++) {
+            const jnode *part = c->kid[j];
+            if (part->t != J_OBJ) continue;
+            const jnode *ty = jget(part, "type");
+            if (!ty || ty->t != J_STR) continue;
+            if (!strcmp(ty->s, "video") || !strcmp(ty->s, "video_url") || !strcmp(ty->s, "audio") ||
+                !strcmp(ty->s, "audio_url") || !strcmp(ty->s, "input_audio")) {
+                snprintf(err, errlen, "%s inputs are not supported (images only)", ty->s); goto fail;
+            }
+            if (strcmp(ty->s, "image_url") && strcmp(ty->s, "image") && strcmp(ty->s, "input_image")) continue;
+            const jnode *u = jget(part, "image_url");
+            if (u && u->t == J_OBJ) u = jget(u, "url");
+            if (!u || u->t != J_STR) u = jget(part, "image");
+            if (!u || u->t != J_STR) { snprintf(err, errlen, "image part without a url"); goto fail; }
+            const char *b = u->sn > 5 && !strncmp(u->s, "data:", 5) ? strstr(u->s, ";base64,") : NULL;
+            if (!b) { snprintf(err, errlen, "only base64 data: URLs are supported for images"); goto fail; }
+            b += 8;
+            if (n == cap) { cap = cap ? 2 * cap : 4; im = realloc(im, cap * sizeof *im); }
+            req_img *x = &im[n];
+            memset(x, 0, sizeof *x);
+            x->data = b64_decode(b, u->sn - (size_t)(b - u->s), &x->len);
+            if (!x->data || !x->len) { snprintf(err, errlen, "image %d: bad base64 data", n + 1); goto fail; }
+            n++;
+            if (qw_image_probe(x->data, x->len, G.cfg.vis_max_pixels, &x->gh, &x->gw)) {
+                snprintf(err, errlen, "image %d: unsupported or corrupt image (PNG, JPEG, BMP and GIF are supported)", n); goto fail;
+            }
+            x->n_tok = x->gh * x->gw / 4;
+            if (x->n_tok > QW_IMG_MAX_TOKENS) { snprintf(err, errlen, "image %d too large", n); goto fail; }
+            uint64_t h = 1469598103934665603ull;
+            for (size_t k = 0; k < x->len; k++) { h ^= x->data[k]; h *= 1099511628211ull; }
+            x->key = (uint32_t)(h ^ (h >> 32)) & 0x7FFFFu;
+        }
+    }
+    *out = im; *nout = n;
+    return 0;
+fail:
+    free_images(im, n);
+    *out = NULL; *nout = 0;
+    return -1;
+}
+/* each <|image_pad|> -> the image's tokens; -1 if the pads and the images do not match */
+static int expand_images(tok_ids *ids, const req_img *im, int n) {
+    tok_ids o = {0};
+    int k = 0;
+    for (size_t i = 0; i < ids->n; i++) {
+        if (ids->ids[i] != TOK_IMAGE_PAD) { tok_ids_push(&o, ids->ids[i]); continue; }
+        if (k >= n) { tok_ids_free(&o); return -1; }
+        for (int t = 0; t < im[k].n_tok; t++) tok_ids_push(&o, QW_IMG_TOK(im[k].key, t));
+        k++;
+    }
+    if (k != n) { tok_ids_free(&o); return -1; }
+    tok_ids_free(ids);
+    *ids = o;
+    return 0;
+}
+
 static void handle_chat(int fd, http_req *rq) {
     jnode *root = rq->body ? jparse_all(rq->body, rq->bodyn) : NULL;
     if (!root || root->t != J_OBJ) { send_error(fd, 400, "invalid_request_error", NULL, "request body must be a JSON object"); jfree(root); return; }
@@ -806,10 +901,20 @@ static void handle_chat(int fd, http_req *rq) {
     co.effort = effort; co.enable_thinking = -1; co.preserve_thinking = preserve; co.add_generation_prompt = 1;
     tok_ids pr = {0};
     char err[512];
-    if (tok_chat_encode_json(G.tk, enc.p, enc.n, &co, &pr, err, sizeof err)) {
+    req_img *imgs = NULL; int nimg = 0;
+    if (collect_images(msgs, &imgs, &nimg, err, sizeof err)) {
         char m2[600]; snprintf(m2, sizeof m2, "invalid messages: %s", err);
         send_error(fd, 400, "invalid_request_error", NULL, m2);
-        sb_free(&enc); tok_ids_free(&pr); jfree(root); return;
+        sb_free(&enc); jfree(root); return;
+    }
+    if (nimg && !G.cfg.vis) {
+        send_error(fd, 400, "invalid_request_error", NULL, "this server has no vision weights: image inputs are not supported");
+        free_images(imgs, nimg); sb_free(&enc); jfree(root); return;
+    }
+    if (tok_chat_encode_json(G.tk, enc.p, enc.n, &co, &pr, err, sizeof err) || (nimg && expand_images(&pr, imgs, nimg))) {
+        char m2[600]; snprintf(m2, sizeof m2, "invalid messages: %s", nimg ? "image parts do not match the rendered prompt" : err);
+        send_error(fd, 400, "invalid_request_error", NULL, m2);
+        sb_free(&enc); tok_ids_free(&pr); free_images(imgs, nimg); jfree(root); return;
     }
     sb_free(&enc);
     const int max_ctx = G.s->max_ctx;
@@ -818,7 +923,7 @@ static void handle_chat(int fd, http_req *rq) {
         snprintf(m2, sizeof m2, "This model's maximum context length is %d tokens. However, your messages resulted in %zu tokens. "
                  "Please reduce the length of the messages.", max_ctx, pr.n);
         send_error(fd, 400, "invalid_request_error", "context_length_exceeded", m2);
-        tok_ids_free(&pr); jfree(root); return;
+        tok_ids_free(&pr); free_images(imgs, nimg); jfree(root); return;
     }
     long room = (long)max_ctx - (long)pr.n - 1;
     int n_max = (int)(max_tokens > 0 && max_tokens < room ? max_tokens : room);
@@ -846,7 +951,7 @@ static void handle_chat(int fd, http_req *rq) {
         else { char what[64]; snprintf(what, sizeof what, "queued %.0f s", now_s() - t_q0); keepalive(&R, what); }
         if (R.aborted) {
             fprintf(stderr, "[%s] prompt %zu tok | client gone while queued (%.0f s)\n", R.id, pr.n, now_s() - t_q0);
-            tok_ids_free(&pr); jfree(root);
+            tok_ids_free(&pr); free_images(imgs, nimg); jfree(root);
             return;
         }
     }
@@ -903,6 +1008,29 @@ static void handle_chat(int fd, http_req *rq) {
     }
     G.hist_ok = 0;
     int fail = 0;
+    /* ---- images whose tokens are fed: encode them (the vision tower borrows the idle prefill buffers) */
+    double t_vis = 0; int vis_n = 0;
+    qw_mm_image *mmi = nimg ? calloc(nimg, sizeof *mmi) : NULL;
+    for (size_t i = 0; i < feed.n && !fail; i++) {
+        if (feed.ids[i] >= 0 || qw_img_tok_idx(feed.ids[i]) != 0) continue;
+        const uint32_t key = qw_img_tok_key(feed.ids[i]);
+        int k = 0; while (k < nimg && imgs[k].key != key) k++;
+        if (k == nimg) { fail = 1; break; }
+        if (imgs[k].emb) continue;
+        const double tv = now_s();
+        qw_image ci;
+        if (qw_image_load(imgs[k].data, imgs[k].len, G.cfg.vis_max_pixels, &ci, err, sizeof err) || ci.gh != imgs[k].gh || ci.gw != imgs[k].gw) {
+            fprintf(stderr, "[%s] image %d: %s\n", R.id, k + 1, err); fail = 1; break;
+        }
+        imgs[k].emb = malloc(sizeof(float) * (size_t)imgs[k].n_tok * QW_HIDDEN);
+        if (!imgs[k].emb || qw_vis_encode(G.cfg.vis, G.cfg.vis_sc, &ci, imgs[k].emb, s->st)) {
+            fprintf(stderr, "[%s] image %d: vision encode failed\n", R.id, k + 1); fail = 1;
+        }
+        qw_image_free(&ci);
+        t_vis += now_s() - tv; vis_n++;
+    }
+    for (int k = 0; k < nimg; k++) mmi[k] = (qw_mm_image){ imgs[k].key, imgs[k].gh, imgs[k].gw, imgs[k].emb };
+    if (fail) { qw_reset(m, s); G.ctx.n = 0; feed.n = 0; }
     double t_pf0 = now_s(), t_ka = t_pf0;
     /* long prompts: prefill in pieces; between pieces check the client and keep the stream alive (SSE comment),
      * so proxies (cloudflared: ~100 s idle) don't drop it. An aborted prefill leaves ctx = what was fed: a retry
@@ -911,7 +1039,8 @@ static void handle_chat(int fd, http_req *rq) {
     while (fed < feed.n) {
         const size_t PCH = 16384;
         size_t c = feed.n - fed < PCH ? feed.n - fed : PCH;
-        if (qw_prefill(m, s, feed.ids + fed, (int)c)) { fail = 1; break; }
+        while (fed + c < feed.n && feed.ids[fed + c] < 0 && qw_img_tok_idx(feed.ids[fed + c]) != 0) c++;   /* never cut an image */
+        if (qw_prefill_mm(m, s, feed.ids + fed, (int)c, mmi, nimg)) { fail = 1; break; }
         fed += c;
         if (fed == feed.n) break;
         if (peer_gone(fd)) { R.aborted = 1; break; }
@@ -1021,7 +1150,8 @@ static void handle_chat(int fd, http_req *rq) {
         if (tools) { sb_puts(&e2, ",\"tools\":"); sb_put(&e2, tools->raw, tools->rawn); }
         sb_putc(&e2, '}');
         tok_chat_opts h = co; h.add_generation_prompt = 0;
-        if (!tok_chat_encode_json(G.tk, e2.p, e2.n, &h, &G.hist, err, sizeof err)) G.hist_ok = 1;
+        if (!tok_chat_encode_json(G.tk, e2.p, e2.n, &h, &G.hist, err, sizeof err) && !(nimg && expand_images(&G.hist, imgs, nimg)))
+            G.hist_ok = 1;
         else G.hist.n = 0;
         sb_free(&a); sb_free(&e2);
     }
@@ -1036,6 +1166,7 @@ static void handle_chat(int fd, http_req *rq) {
         if (park_b > 0) o += snprintf(pk + o, sizeof pk - o, " | parked %d tok (%.0f MB) %.2f s", park_n, park_b / 1e6, t_park);
         else if (park_b < 0 && park_n >= PARK_MIN) o += snprintf(pk + o, sizeof pk - o, " | not parked (%d tok)", park_n);
         if (rest_slot >= 0) o += snprintf(pk + o, sizeof pk - o, " | restored %d tok from slot %d %.2f s", rest_n, rest_slot, t_rest);
+        if (nimg) o += snprintf(pk + o, sizeof pk - o, " | images %d, encoded %d in %.2f s", nimg, vis_n, t_vis);
         (void)o;
     }
     fprintf(stderr, "[%s] prompt %zu tok (reused %zu, mode %d) prefill %zu tok %.0f tok/s | gen %d tok %.1f tok/s | %s%s%s | %.2f s%s\n",
@@ -1077,6 +1208,7 @@ static void handle_chat(int fd, http_req *rq) {
     sb_free(&R.rc.all); sb_free(&R.rc.ws); sb_free(&R.cc.all); sb_free(&R.cc.ws); sb_free(&R.hold);
     sb_free(&R.content); sb_free(&R.calls_json);
     tok_ids_free(&pr); tok_ids_free(&feed); tok_ids_free(&gen); tok_ids_free(&toolids);
+    free_images(imgs, nimg); free(mmi);
     jfree(root);
 }
 

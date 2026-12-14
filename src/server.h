@@ -13,6 +13,9 @@ typedef struct {
     tok_effort default_effort; /* when the request does not choose one */
     int verbose;
     int park_mb;               /* host memory for parked conversations (snapshot + KV rows), 0 = off */
+    struct qw_vision *vis;     /* vision tower (NULL: image inputs are rejected) */
+    const void *vis_sc;        /* its scratch (qw_vis_scratch *) */
+    int vis_max_pixels;        /* resized image area cap */
 } qw_server_cfg;
 
 /* Serves until the process is killed. Returns non-zero on a setup error. */

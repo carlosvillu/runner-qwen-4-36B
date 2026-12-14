@@ -130,6 +130,13 @@ static __device__ __forceinline__ void qw_rope_pair_smem(float *x, int pos, int 
     x[d + 32] = x1 * c + x0 * s;
 }
 
+/* interleaved M-RoPE (mrope_section [11, 11, 10]): frequency k uses the h position if k % 3 == 1 and
+ * k < 33, the w position if k % 3 == 2 and k < 30, else the t position (spec 01 §6, image tokens). */
+static __device__ __forceinline__ void qw_rope_pair_smem3(float *x, int pt, int ph, int pw, int d) {
+    const int pos = (d % 3 == 1 && d < 33) ? ph : (d % 3 == 2 && d < 30) ? pw : pt;
+    qw_rope_pair_smem(x, pos, d);
+}
+
 #define QW_CUDA_LAUNCH_CHECK() (cudaPeekAtLastError() == cudaSuccess ? 0 : -1)
 
 #endif

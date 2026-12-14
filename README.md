@@ -8,6 +8,16 @@ Runner de Qwen4-35B-A3B en C/CUDA puro, sin librerías de inferencia, optimizado
 
 Se compila con `make -f mk/qw4.mk qw4`. El binario queda en `build/qw4`.
 
+## Visión (2026-12-14)
+
+El runner acepta imágenes: `--image FICHERO` en la CLI y partes `image_url` con `data:` URLs en base64 en la API (PNG, JPEG, BMP y GIF).
+
+- **Pesos:** `python3 tools/fetch_visual.py` descarga solo los tensores `model.visual.*` (851 MiB) a `models/vision/visual.safetensors`. Sin ese fichero, o con `--no-vision`, el runner sigue siendo solo de texto.
+- **Sin VRAM propia:** los pesos de la torre se leen de RAM y se suben bloque a bloque por los buffers de expertos. Las activaciones usan los buffers del prefill. No se quita ningún experto de la GPU, así que la velocidad de texto no cambia (la salida de texto es idéntica bit a bit).
+- **Límite:** 9100 parches por imagen (2275 tokens, 2,33 Mpx). Las imágenes más grandes se reducen. Codificar una imagen de ~1000 parches tarda ~75 ms en la GPU.
+- **Posiciones:** M-RoPE 3D para los tokens de imagen. La caché de prefijos distingue imágenes por un hash de sus bytes.
+- **Validación:** `make -f mk/qw4.mk vis-test` compila `build/vis_test`, que compara la torre con la referencia fp32 de transformers que genera `tests/vision/ref_vis.py` (coseno 0,99997). `tests/ref/real_layer_ref.py --image-embeds/--image-grid` da los logits de referencia del modelo completo con imagen.
+
 ## Evaluación: local frente al modelo completo y frente a Opus 4.6 (2026-12-10)
 
 Se compararon tres modelos:

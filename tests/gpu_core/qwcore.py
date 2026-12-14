@@ -20,7 +20,8 @@ class QsaW(C.Structure):
 
 
 class QsaS(C.Structure):
-    _fields_ = [("k", vp), ("v", vp), ("ik", vp), ("tail", vp), ("max_ctx", C.c_int)]
+    _fields_ = [("k", vp), ("v", vp), ("ik", vp), ("tail", vp), ("max_ctx", C.c_int), ("ks", vp), ("vs", vp),
+                ("rdelta", vp), ("rpos3", vp), ("rpos_p0", C.c_int)]
 
 
 class PleW(C.Structure):
