@@ -442,12 +442,15 @@ static long park_live(int keep) {
         a = p->kv_n; ma = p->mtp_n;
     } else {
         if (w >= 0) park_drop(&G.park[w]);
-        int cap = need + (need / 4 < 32768 ? need / 4 : 32768) + 8192;   /* room to grow before the next reallocation */
-        cap = (cap + 16383) & ~16383;
+        /* room to grow before the next reallocation (a full copy, ~0.4 s per GB): small, since the budget has to
+         * hold two long conversations at once (the one being parked and `keep`, which is about to be restored) */
+        int cap = need + (need / 32 < 8192 ? need / 32 : 8192) + 2048;
+        cap = (cap + 4095) & ~4095;
         if (cap > s->max_ctx) cap = s->max_ctx & ~3;
         size_t bytes = park_bytes(cap);
-        if (bytes > G.park_budget) { cap = (need + 3) & ~3; bytes = park_bytes(cap); }
-        if (bytes > G.park_budget) return -1;
+        const size_t avail = G.park_budget - (keep >= 0 ? G.park[keep].bytes : 0);   /* what evictions can free */
+        if (bytes > avail) { cap = (need + 3) & ~3; bytes = park_bytes(cap); }
+        if (bytes > avail) return -1;   /* does not fit even exactly: evict nothing */
         for (;;) {   /* room: a free slot and the budget (evict least recently used) */
             int fr = -1, lru = -1;
             for (int i = 0; i < MAX_PARK; i++) {
