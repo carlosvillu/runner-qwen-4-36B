@@ -78,8 +78,11 @@ Parámetros soportados: `messages`, `tools`, `stream`, `stream_options.include_u
    conversación pise el estado, la actual (≥ 4096 tokens) se guarda en RAM pinned: snapshot + filas de la
    caché KV (~12,4 KB/token en q8; si ya estaba guardada, solo las filas nuevas). Si una petición continúa
    una conversación aparcada, se restaura (~10 GB/s: 20K tokens en ~0,02 s) en vez de rehacer el prefill.
-   Hasta 6 conversaciones, LRU dentro de `--park-mb` (6144 por defecto; 0 lo desactiva). La salida es
-   idéntica a no haber cambiado de conversación (`qw4 --snaptest --text-file F`).
+   Hasta 6 conversaciones, LRU dentro de `--park-mb` (6144 por defecto; 0 lo desactiva; el servicio usa
+   8192). Al cambiar de conversación tienen que caber a la vez la que sale y la que vuelve: con 8 GB, unos
+   600K tokens entre las dos. Cada una reserva poco margen para crecer (≤ 10K tokens); si se queda corta se
+   vuelve a copiar entera (~0,4 s por GB). La salida es idéntica a no haber cambiado de conversación
+   (`qw4 --snaptest --text-file F`).
 
 Las peticiones se atienden de una en una. Las que esperan reciben keep-alive cada 5 s (SSE `: queued N s`;
 sin stream, cabeceras 200 adelantadas + espacios) y se descartan si el cliente se va. El log de cada

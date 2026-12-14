@@ -442,12 +442,15 @@ static long park_live(int keep) {
         a = p->kv_n; ma = p->mtp_n;
     } else {
         if (w >= 0) park_drop(&G.park[w]);
-        int cap = need + (need / 4 < 32768 ? need / 4 : 32768) + 8192;   /* room to grow before the next reallocation */
-        cap = (cap + 16383) & ~16383;
+        /* room to grow before the next reallocation (a full copy, ~0.4 s per GB): small, since the budget has to
+         * hold two long conversations at once (the one being parked and `keep`, which is about to be restored) */
+        int cap = need + (need / 32 < 8192 ? need / 32 : 8192) + 2048;
+        cap = (cap + 4095) & ~4095;
         if (cap > s->max_ctx) cap = s->max_ctx & ~3;
         size_t bytes = park_bytes(cap);
-        if (bytes > G.park_budget) { cap = (need + 3) & ~3; bytes = park_bytes(cap); }
-        if (bytes > G.park_budget) return -1;
+        const size_t avail = G.park_budget - (keep >= 0 ? G.park[keep].bytes : 0);   /* what evictions can free */
+        if (bytes > avail) { cap = (need + 3) & ~3; bytes = park_bytes(cap); }
+        if (bytes > avail) return -1;   /* does not fit even exactly: evict nothing */
         for (;;) {   /* room: a free slot and the budget (evict least recently used) */
             int fr = -1, lru = -1;
             for (int i = 0; i < MAX_PARK; i++) {
@@ -507,6 +510,7 @@ typedef struct {
     int ncalls;
     int sent_role;
     int early;              /* non-stream: 200 headers already sent (keep-alive spaces before the JSON body) */
+    double t_tx;            /* when the last bytes went to the client (now_s) */
 } resp;
 
 /* keep long requests alive through proxies (cloudflared drops ~100 s of silence): SSE comment when
@@ -521,10 +525,12 @@ static void keepalive(resp *R, const char *what) {
         R->early = 1;
     } else kn = snprintf(kb, sizeof kb, " ");
     if (send_all(R->fd, kb, (size_t)kn)) R->aborted = 1;
+    R->t_tx = now_s();
 }
 static void sse_send(resp *R, const sb *chunk) {
     if (!R->stream || R->aborted) return;
     if (send_all(R->fd, chunk->p, chunk->n)) R->aborted = 1;
+    R->t_tx = now_s();
 }
 static void sse_head(resp *R, sb *b) {
     sb_puts(b, "data: {\"id\":"); sb_jstr(b, R->id, strlen(R->id));
@@ -969,7 +975,9 @@ static void handle_chat(int fd, http_req *rq) {
             if (R.stopped) { finish = "stop"; unstated = !dec; break; }
         }
         if ((n & 15) == 0 && peer_gone(fd)) R.aborted = 1;
-        if ((n & 15) == 0 && !R.stream && now_s() - t_ka > 5) { keepalive(&R, "gen"); t_ka = now_s(); }
+        /* silence while generating: non-stream always, stream inside a tool call (sent only when it closes)
+         * or behind held-back content; a long write() is minutes of it and cloudflared drops ~100 s */
+        if ((n & 15) == 0 && now_s() - (R.t_tx > t_ka ? R.t_tx : t_ka) > 5) { keepalive(&R, "gen"); t_ka = now_s(); }
         if (R.aborted) { unstated = !dec; break; }
         if (n >= n_max) { if (!dec) { if (qw_decode(m, s, tok)) fail = 1; } finish = "length"; break; }
         if (dec) continue;
