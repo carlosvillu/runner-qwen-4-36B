@@ -168,7 +168,7 @@ int qw_load(qw_model *m, const char *core_path, const char *ple_path, const qw_o
             qw_dense_type = RQ_Q6_P;
             qw_hc_up_perm = !getenv("QW_NO_HCUP");
         }
-        if (o->verbose) fprintf(stderr, "dense projections: %s\n", g_d6_open ? "Q6_P (qwen4-dense6.rq)" : "Q8_0");
+        if (o->verbose) fprintf(stderr, "dense projections: %s\n", g_d6_open ? d6 : "Q8_0");
     }
     CK(cudaSetDevice(0));
     CK(cudaSetDeviceFlags(cudaDeviceMapHost | cudaDeviceScheduleSpin));

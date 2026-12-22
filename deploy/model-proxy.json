@@ -22,6 +22,43 @@
         "thinkingcap"
       ],
       "load_timeout": 300
+    },
+    "nemochonk": {
+      "unit": "nemochonk-runner.service",
+      "port": 8083,
+      "models": [
+        "nemochonk-nano-95b-a7b",
+        "nemochonk"
+      ],
+      "load_timeout": 300
+    },
+    "muse": {
+      "unit": "muse-runner.service",
+      "port": 8084,
+      "models": [
+        "muse-glimmer-1.5-30b",
+        "muse"
+      ],
+      "load_timeout": 240
+    },
+    "muse-long": {
+      "unit": "muse-long-runner.service",
+      "port": 8085,
+      "models": [
+        "muse-glimmer-1.5-30b-long",
+        "muse-long"
+      ],
+      "load_timeout": 240
+    },
+    "cascade3": {
+      "unit": "cascade3-runner.service",
+      "port": 8086,
+      "models": [
+        "nemotron-cascade-3",
+        "cascade3",
+        "nemotron-labs-cascade-3-30b-a3b"
+      ],
+      "load_timeout": 240
     }
   }
 }

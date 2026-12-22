@@ -157,9 +157,11 @@ typedef struct {
     int add_generation_prompt;  /* 1 for inference */
     const char *const *tools_json; int n_tools;  /* json.dumps(tool, ensure_ascii=False)
                                     of each *normalized* tool ({"type":"function",...}) */
+    int join_text;              /* tokenize the text between two special tokens in one go, as HF apply_chat_template
+                                 * does; 0 = per segment, as Qwen's encoding_qwen4.py (default) */
 } tok_chat_opts;
 static inline tok_chat_opts tok_chat_defaults(void) {
-    tok_chat_opts o = { TOK_EFFORT_DEFAULT, -1, 1, 1, NULL, 0 };
+    tok_chat_opts o = { TOK_EFFORT_DEFAULT, -1, 1, 1, NULL, 0, 0 };
     return o;
 }
 
