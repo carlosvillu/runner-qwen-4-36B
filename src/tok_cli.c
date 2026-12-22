@@ -72,7 +72,7 @@ static double now(void) {
 
 static int usage(void) {
     fprintf(stderr, "usage: tok [--vocab PATH] encode [--special] | decode | stream | pieces |\n"
-                    "           chat [--effort E] [--thinking on|off] [--no-gen] [--no-preserve] [--text] |\n"
+                    "           chat [--effort E] [--thinking on|off] [--no-gen] [--no-preserve] [--hf-chat] [--text] |\n"
                     "           bench FILE [REPS]\n");
     return 2;
 }
@@ -135,6 +135,7 @@ int main(int argc, char **argv) {
                 o.enable_thinking = !strcmp(argv[++a], "on");
             } else if (!strcmp(argv[a], "--no-gen")) o.add_generation_prompt = 0;
             else if (!strcmp(argv[a], "--no-preserve")) o.preserve_thinking = 0;
+            else if (!strcmp(argv[a], "--hf-chat")) o.join_text = 1;
             else if (!strcmp(argv[a], "--text")) text = 1;
             else return usage();
         }

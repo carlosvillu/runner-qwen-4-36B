@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "../src/rq_file.h"
 
 static float h2f(uint16_t h) {
@@ -151,8 +152,8 @@ int main(int argc, char **argv) {
         free(buf);
         in_b += src->nbytes; out_b += tab[i].nbytes;
     }
-    /* pad to file_size */
-    if (fseeko(o, (off_t)off - 1, SEEK_SET) || fputc(0, o) == EOF) { perror("pad"); return 1; }
+    /* pad to file_size (extends only: the last tensor may end exactly there) */
+    if (fflush(o) || ftruncate(fileno(o), (off_t)off)) { perror("pad"); return 1; }
     if (fclose(o)) { perror("close"); return 1; }
     if (rename(tmp, argv[2])) { perror("rename"); return 1; }
     fprintf(stderr, "requant6: %u tensors, %.3f GB Q8_0 -> %.3f GB Q6_P, file %.3f GB\n", n, in_b / 1e9, out_b / 1e9,

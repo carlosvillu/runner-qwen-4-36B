@@ -108,6 +108,48 @@ pi --model qwen4-local/qwen4-35b-a3b --thinking medium
 
 Nota: con `pi -p` desde un script sin TTY, redirigir `</dev/null` o Pi se queda esperando stdin.
 
+## Adapter de Pi (2026-12-22)
+
+El servicio carga el base con el LoRA [harness-hub/Qwen4-35B-A3B-pi-adapted](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted)
+ya fusionado. El nombre del modelo no cambia. Son dos ajustes en `qwen4-runner.service`:
+
+- `Environment=QW_DENSE6=…/models/qwen4-dense6-pi.rq`: overlay denso con las 40 matrices q/k/v/o de las 10 capas de
+  atención completa adaptadas. El resto del modelo es el de siempre.
+- `--hf-chat`: tokeniza el prompt como `apply_chat_template` de HF, que es como se entrenó el adapter. Solo cambia los
+  saltos de línea pegados al texto de la plantilla (un resultado de tool acabado en `\n` da un token `\n\n`, no dos `\n`).
+
+**Volver al base:** quitar los dos ajustes, `systemctl daemon-reload` y reiniciar `qwen4-runner`.
+
+**Regenerar el overlay** (`ADAPTER_DIR` con `adapter_config.json` y `adapter_model.safetensors`; baja ~550 MB del base):
+
+```
+gcc-12 -O3 -march=znver4 -std=gnu11 tools/requant6.c src/rq_file.c -o build/requant6 -lm -lpthread
+make build/libquants.so
+.venv/bin/python -I tools/merge_lora.py ADAPTER_DIR models/qwen4-dense6-pi.rq
+```
+
+El overlay base tiene a cero su último byte (bug de relleno de `requant6`, ya corregido; solo toca los borradores MTP) y la
+herramienta lo copia. En el overlay desplegado ese byte está arreglado (`0xaa`), así que el sha no coincide si se regenera.
+
+**Comprobado:** las 40 matrices en Q8_0 son idénticas byte a byte a las del GGUF fusionado oficial. Con `--hf-chat`, los
+tokens del prompt coinciden con los de la plantilla HF, salvo si el contenido incluye literales como `<|image_pad|>`, que
+aquí nunca se interpretan como tokens especiales.
+
+**Base usado:** la revisión `c93e56b8` de Qwen, no la `849378c8` de su evaluación. Los shards 31–33 cambian («Update MTP
+weights»), pero las 40 matrices son las mismas. **Cuantización:** a 6 bits el cambio del LoRA se conserva de media, con más
+ruido que en Q8_0 (en el subespacio del adapter, coseno 0,88–0,99 frente a 0,98–0,99).
+
+**Medido** con Pi 1.8.0 en `high`, 6 tareas cortas × 3 repeticiones. Compara el servicio de antes con el de ahora, así que
+mezcla el adapter y `--hf-chat`. Favorable pero no concluyente: los intervalos incluyen el 1. Está en `tools/eval/pi_ab/`:
+
+| | Antes (base) | Ahora (adapter + `--hf-chat`) |
+|---|---|---|
+| Resueltas | 18/18 | 17/18 |
+| Tokens de salida (tareas resueltas, ratio) | 1 | 0,74 [0,56–1,06] |
+| Llamadas a tools (ratio) | 1 | 0,90 [0,75–1,10] |
+| Tiempo por tarea (ratio) | 1 | 0,72 [0,54–1,03] |
+| Generación | 83,7 tok/s | 84,0 tok/s |
+
 ## Rendimiento (RTX 4060 Ti 16 GB)
 
 Prefill ~2400 tok/s, decode ~110–130 tok/s (MTP especulativo), primera respuesta de un agent

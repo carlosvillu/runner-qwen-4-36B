@@ -130,7 +130,8 @@ static void usage(void) {
         "  --spec / --no-spec  MTP speculative decoding, on by default for chat (up to 2 drafts/step; --spec-n 1)\n"
         "  --draft-vocab N   lm_head rows used for drafting [65536]\n"
         "  --image FILE      image for -p (or replaces <|image_pad|> in --ids)   --vis-max-px N  cap resized image area\n"
-        "  --vision PATH     vision weights [DIR/vision/visual.safetensors]      --no-vision\n");
+        "  --vision PATH     vision weights [DIR/vision/visual.safetensors]      --no-vision\n"
+        "  --hf-chat         tokenize the chat prompt as HF apply_chat_template (fine-tunes trained with it)\n");
 }
 
 /* ---- images on the command line (--image FILE): the vision tower borrows the prefill scratch */
@@ -185,7 +186,7 @@ int main(int argc, char **argv) {
     const char *core_override = NULL, *ple_override = NULL, *dec_s = NULL;
     int graph_decode = 0, spec_off = 0, snaptest = 0, ppl_tail = 0;
     const char *ppl_save = NULL, *ppl_ref = NULL;
-    int serve = 0, port = 8080, n_snap = 4, park_mb = 6144; const char *host = "127.0.0.1", *key_file = NULL, *model_name = NULL;
+    int serve = 0, port = 8080, n_snap = 4, park_mb = 6144; const char *host = "127.0.0.1", *key_file = NULL, *model_name = NULL; int hf_chat = 0;
     int n_max = 4096, bench = 0, pp = 512, tg = 128, show_think = 0, decode_steps = 0;
     sampler sp = { 1.0f, 0.95f, 0.0f, 20, 0 };
     int temp_set = 0;
@@ -245,6 +246,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--image")) image_file = NEXT;
         else if (!strcmp(a, "--vision")) vision_path = NEXT;
         else if (!strcmp(a, "--no-vision")) no_vision = 1;
+        else if (!strcmp(a, "--hf-chat")) hf_chat = 1;
         else if (!strcmp(a, "--vis-max-px")) vis_max_px = atoi(NEXT);
         else { usage(); return 1; }
     }
@@ -461,7 +463,7 @@ int main(int argc, char **argv) {
             if (!key) return 1;
             while (kl && (key[kl - 1] == '\n' || key[kl - 1] == '\r' || key[kl - 1] == ' ')) key[--kl] = 0;
         } else if (getenv("QW_API_KEY")) key = strdup(getenv("QW_API_KEY"));
-        qw_server_cfg sc = { host, port, key, model_name, n_snap, TOK_EFFORT_HIGH, o.verbose, park_mb, g_vis, &g_vsc, g_vis_maxpx };
+        qw_server_cfg sc = { host, port, key, model_name, n_snap, TOK_EFFORT_HIGH, o.verbose, park_mb, g_vis, &g_vsc, g_vis_maxpx, hf_chat };
         if (effort_s) {
             if (!strcmp(effort_s, "off")) sc.default_effort = TOK_EFFORT_OFF;
             else if (!strcmp(effort_s, "low")) sc.default_effort = TOK_EFFORT_LOW;
@@ -526,7 +528,7 @@ int main(int argc, char **argv) {
         return same && same2 ? 0 : 1;
     }
     /* ---------------------------------------------------------- chat */
-    tok_chat_opts co = tok_chat_defaults();
+    tok_chat_opts co = tok_chat_defaults(); co.join_text = hf_chat;
     if (effort_s) {
         if (!strcmp(effort_s, "off")) co.effort = TOK_EFFORT_OFF;
         else if (!strcmp(effort_s, "low")) co.effort = TOK_EFFORT_LOW;

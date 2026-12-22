@@ -782,12 +782,33 @@ typedef struct {
 
 typedef struct {
     const tokenizer *t; tok_ids *out; int rc;
+    int join; sbuf run;      /* join_text: plain text since the last special token */
 } emitter;
+static void emit_flush(emitter *e) {
+    if (e->run.oom) e->rc = -1;
+    if (!e->rc && e->run.n && tok_encode(e->t, e->run.p, e->run.n, 0, e->out)) e->rc = -1;
+    e->run.n = 0;
+}
 static void emit(emitter *e, sv s, int special) {
     if (e->rc || !s.n) return;               /* empty segments are skipped */
+    if (e->join) { sb_put(&e->run, s.p, s.n); return; }
     if (tok_encode(e->t, s.p, s.n, special, e->out)) e->rc = -1;
 }
-static void emit_S(emitter *e, const char *s) { emit(e, sv_c(s), 1); }
+/* template text, may hold special tokens; with join_text only these split the text runs (content never does) */
+static void emit_S(emitter *e, const char *s) {
+    static const char *const sp[] = { "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>", "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>" };
+    if (!e->join) { emit(e, sv_c(s), 1); return; }
+    while (*s && !e->rc) {
+        size_t l = 0;
+        for (size_t i = 0; *s == '<' && !l && i < sizeof sp / sizeof *sp; i++)
+            if (!strncmp(s, sp[i], strlen(sp[i]))) l = strlen(sp[i]);
+        if (!l) { sb_putc(&e->run, *s++); continue; }
+        emit_flush(e);
+        if (!e->rc && tok_encode(e->t, s, l, 1, e->out)) e->rc = -1;
+        s += l;
+    }
+}
 
 static void emit_media(emitter *e, int type) {
     if (type == TOK_PART_IMAGE) emit_S(e, "<|vision_start|><|image_pad|><|vision_end|>");
@@ -874,7 +895,7 @@ static int chat_render(const tokenizer *t, imsg *in, int n, const tok_chat_opts 
     }
     reorder_tool_results(msgs, n);
 
-    emitter E = { t, out, 0 }, *e = &E;
+    emitter E = { .t = t, .out = out, .join = o->join_text }, *e = &E;
     char hdr[64];
     snprintf(hdr, sizeof hdr, "Reasoning effort is set to %s.", effort_name(effort));
     /* effort system turn (always msgs[0]); tools attach to it */
@@ -945,6 +966,8 @@ static int chat_render(const tokenizer *t, imsg *in, int n, const tok_chat_opts 
         emit_S(e, "<think>");
         if (effort == TOK_EFFORT_OFF) emit_S(e, "</think>");
     }
+    emit_flush(e);
+    free(E.run.p);
     free(msgs);
     if (E.rc) { seterr(err, errlen, "OOM"); return -1; }
     return 0;

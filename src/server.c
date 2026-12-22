@@ -898,7 +898,7 @@ static void handle_chat(int fd, http_req *rq) {
     if (tools) { sb_puts(&enc, ",\"tools\":"); sb_put(&enc, tools->raw, tools->rawn); }
     sb_putc(&enc, '}');
     tok_chat_opts co = tok_chat_defaults();
-    co.effort = effort; co.enable_thinking = -1; co.preserve_thinking = preserve; co.add_generation_prompt = 1;
+    co.effort = effort; co.enable_thinking = -1; co.preserve_thinking = preserve; co.add_generation_prompt = 1; co.join_text = G.cfg.hf_chat;
     tok_ids pr = {0};
     char err[512];
     req_img *imgs = NULL; int nimg = 0;

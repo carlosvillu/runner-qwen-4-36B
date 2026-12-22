@@ -16,6 +16,7 @@ typedef struct {
     struct qw_vision *vis;     /* vision tower (NULL: image inputs are rejected) */
     const void *vis_sc;        /* its scratch (qw_vis_scratch *) */
     int vis_max_pixels;        /* resized image area cap */
+    int hf_chat;               /* tok_chat_opts.join_text for every request */
 } qw_server_cfg;
 
 /* Serves until the process is killed. Returns non-zero on a setup error. */
